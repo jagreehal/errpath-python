@@ -1,0 +1,172 @@
+name: 'errpath review'
+description: >-
+  Reviews how a pull request changes error propagation, recovery and panic paths
+  in Python Result code, as one sticky PR comment, inline annotations and the job summary.
+author: 'Jag Reehal'
+branding:
+  icon: 'git-pull-request'
+  color: 'orange'
+
+inputs:
+  path:
+    description: 'Repo-relative paths to review, space separated. Empty reviews everything.'
+    default: ''
+  base:
+    description: 'Ref to compare from. Defaults to the PR base, or the previous commit on push.'
+    default: ''
+  head:
+    description: 'Ref holding the change. Defaults to the PR head, or HEAD on push.'
+    default: ''
+  comment:
+    description: 'Post (and keep updating) one review comment on the pull request.'
+    default: 'true'
+  comment-on:
+    description: 'Lowest risk that gets a PR comment: low, moderate or high.'
+    default: 'moderate'
+  annotations:
+    description: 'Annotate new findings inline in the Files changed tab.'
+    default: 'true'
+  fail-on:
+    description: 'Fail the job at this risk or above: never, moderate or high.'
+    default: 'never'
+  diagrams:
+    description: 'Mermaid diagrams in the comment: open or collapsed.'
+    default: 'collapsed'
+  version:
+    description: 'errpath version to install from PyPI. Empty installs the latest.'
+    default: ''
+  cli:
+    description: 'Command that runs errpath, instead of installing it, like "python -m errpath.cli".'
+    default: ''
+  github-token:
+    description: 'Token used to post the comment.'
+    default: ${{ github.token }}
+
+outputs:
+  risk:
+    description: 'Risk: low, moderate or high.'
+    value: ${{ steps.review.outputs.risk }}
+  changed:
+    description: 'Whether any change to a failure path was seen.'
+    value: ${{ steps.review.outputs.changed }}
+  report:
+    description: 'Path of the JSON report.'
+    value: ${{ steps.review.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install errpath
+      if: inputs.cli == ''
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -n "$VERSION" ]; then
+          pip install "errpath==$VERSION"
+        else
+          pip install errpath
+        fi
+
+    - name: Resolve refs
+      id: refs
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_HEAD: ${{ inputs.head }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        base="${INPUT_BASE:-${PR_BASE:-$PUSH_BEFORE}}"
+        head="${INPUT_HEAD:-${PR_HEAD:-HEAD}}"
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+          git fetch --no-tags --unshallow origin 2>/dev/null || true
+        fi
+        case "$base" in ''|0000000000000000000000000000000000000000) base=HEAD~1 ;; esac
+        git fetch --no-tags origin "$base" "$head" 2>/dev/null || true
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+        echo "head=$head" >> "$GITHUB_OUTPUT"
+
+    - name: Review
+      id: review
+      shell: bash
+      env:
+        CLI: ${{ inputs.cli }}
+        PATHS: ${{ inputs.path }}
+        DIAGRAMS: ${{ inputs.diagrams }}
+        COMMENT_ON: ${{ inputs.comment-on }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        BASE: ${{ steps.refs.outputs.base }}
+        HEAD: ${{ steps.refs.outputs.head }}
+      run: |
+        set -euo pipefail
+        case "$COMMENT_ON" in low|moderate|high) ;; *) echo "::error::comment-on must be low, moderate or high"; exit 1 ;; esac
+        case "$FAIL_ON" in never|moderate|high) ;; *) echo "::error::fail-on must be never, moderate or high"; exit 1 ;; esac
+        out="$RUNNER_TEMP/errpath-review"
+        mkdir -p "$out"
+        read -ra cli <<< "${CLI:-errpath}"
+        read -ra paths <<< "$PATHS"
+        "${cli[@]}" review ${paths[@]+"${paths[@]}"} --diagrams "$DIAGRAMS" --base "$BASE" --head "$HEAD" --format json -o "$out/review.json"
+        jq -r .markdown "$out/review.json" > "$out/review.md"
+        jq -r 'if .changed then .markdown else .summary end' "$out/review.json" >> "$GITHUB_STEP_SUMMARY"
+        at_least() { jq -r --arg at "$1" '{"low": 1, "moderate": 2, "high": 3} as $r | .changed and $r[.risk] >= ($r[$at] // 9)' "$out/review.json"; }
+        {
+          echo "risk=$(jq -r .risk "$out/review.json")"
+          echo "changed=$(jq -r .changed "$out/review.json")"
+          echo "report=$out/review.json"
+          echo "dir=$out"
+          echo "comment=$(at_least "$COMMENT_ON")"
+          echo "fail=$(at_least "$FAIL_ON")"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Annotate new findings
+      if: inputs.annotations == 'true'
+      shell: bash
+      env:
+        DIR: ${{ steps.review.outputs.dir }}
+      run: |
+        jq -r '
+          def msg: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+          def prop: msg | gsub(","; "%2C") | gsub(":"; "%3A");
+          .newFindings[]
+          | "::\(if .severity == "error" then "error" else "warning" end) file=\(.file | prop),line=\(.line),title=\("errpath " + .rule | prop)::\(.message | msg)"
+        ' "$DIR/review.json"
+
+    - name: Update review comment
+      if: inputs.comment == 'true' && github.event.pull_request
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        DIR: ${{ steps.review.outputs.dir }}
+        WANTED: ${{ steps.review.outputs.comment }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        set -uo pipefail
+        marker='<!-- errpath-review -->'
+        existing=$( (gh api "repos/$REPO/issues/$PR/comments" --paginate \
+          --jq "map(select(.body | startswith(\"$marker\"))) | .[].id" || true) | head -n1)
+        update() {
+          if [ "$WANTED" = true ] && [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F body=@"$DIR/review.md" --silent
+          elif [ "$WANTED" = true ]; then
+            gh api "repos/$REPO/issues/$PR/comments" -F body=@"$DIR/review.md" --silent
+          elif [ -n "$existing" ]; then
+            gh api -X DELETE "repos/$REPO/issues/comments/$existing" --silent
+          fi
+        }
+        update || echo "::warning::errpath could not update the review comment (read-only token? fork PR?). The report is in the job summary."
+
+    - name: Gate
+      shell: bash
+      env:
+        FAIL: ${{ steps.review.outputs.fail }}
+        RISK: ${{ steps.review.outputs.risk }}
+        FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        if [ "$FAIL" = true ]; then
+          echo "::error::errpath: $RISK risk, and fail-on is $FAIL_ON (see the job summary)"
+          exit 1
+        fi

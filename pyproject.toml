@@ -1,0 +1,85 @@
+[project]
+name = "errpath"
+version = "0.1.0"
+description = "Result types for Python. See every error path."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = [
+    "result",
+    "error-handling",
+    "railway",
+    "xstate",
+    "machinejson",
+    "static-analysis",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[[project.authors]]
+name = "Jag Reehal"
+email = "jag@jagreehal.com"
+
+[project.urls]
+Homepage = "https://github.com/jagreehal/errpath-python"
+Documentation = "https://github.com/jagreehal/errpath-python#readme"
+Repository = "https://github.com/jagreehal/errpath-python"
+Issues = "https://github.com/jagreehal/errpath-python/issues"
+
+[project.scripts]
+errpath = "errpath.cli:main"
+
+[dependency-groups]
+# `uv sync` installs these by default.
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff>=0.14",
+    "ty==0.0.103",  # pre-1.0: pinned, since new releases can add new errors
+]
+# For examples/ only; errpath itself has no dependencies.
+examples = [
+    "pydantic-ai-slim[openai]>=2.66",  # openai: also talks to Ollama
+]
+
+[tool.uv]
+default-groups = ["dev", "examples"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP", "ARG", "SIM"]
+ignore = ["E501", "B904"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ARG001", "ARG005"]  # fixtures and decorator targets keep unused args
+"examples/**" = ["ARG001"]
+
+[tool.ty.environment]
+python-version = "3.11"  # lowest supported version, so newer-only APIs are caught
+
+[tool.ty.src]
+include = ["src", "examples"]
