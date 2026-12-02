@@ -1,4 +1,4 @@
-"""Versioned error-path IR (aligned with Rust errpath schema_version 1)."""
+"""Versioned error-path IR (schema_version 1)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any, Literal
 SCHEMA_VERSION = 1
 NO_PANIC = "no-panic"
 NO_SWALLOW = "no-swallow"
+UNHANDLED_ERROR = "unhandled-error"
 
 
 class Confidence(StrEnum):

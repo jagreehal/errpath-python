@@ -1132,3 +1132,565 @@ def test_review_reports_a_new_gap_even_without_other_changes() -> None:
     assert not compare(
         analyse_source(head, file="m.py"), analyse_source(moved, file="m.py")
     ).changed
+
+
+UNHANDLED_DEFS = """
+from errpath import Err, Ok, Result
+
+
+class NotFound(Exception):
+    pass
+
+
+class Gone(NotFound):
+    pass
+
+
+class Denied(Exception):
+    pass
+
+
+def get(k: str) -> Result[int, Gone | Denied]:
+    return Ok(1)
+
+
+def label(k: str) -> Result[int, str]:
+    return Ok(1)
+"""
+
+
+def _unhandled(body: str) -> list[str]:
+    report = analyse_source(UNHANDLED_DEFS + body)
+    return [f.message for f in report.findings if f.rule == "unhandled-error"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # every error named, a parent class covers its subclass
+        "def h():\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(NotFound()): return 404\n        case Err(Denied()): return 403\n",
+        # or-pattern inside Err, through a variable, with 'as'
+        "def h():\n    r = get('a')\n    match r:\n        case Ok(v): return v\n"
+        "        case Err(Gone() | Denied() as e): return e\n",
+        # one generic error arm is deliberate, not a missed case
+        "def h():\n    match get('a'):\n        case Ok(v): return v\n        case Err(e): return e\n",
+        # a str error has no class to name
+        "def h():\n    match label('a'):\n        case Ok(v): return v\n"
+        "        case Err('x'): return 1\n        case _: return 2\n",
+    ],
+)
+def test_unhandled_error_silent_when_handled(body: str) -> None:
+    assert _unhandled(body) == []
+
+
+def test_unhandled_error_falls_to_catch_all() -> None:
+    body = (
+        "def h():\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(Gone()): return 410\n        case Err(e): return 500\n"
+    )
+    assert _unhandled(body) == ["`Denied` from `get` falls to the catch-all `case`"]
+
+
+def test_unhandled_error_matches_no_case() -> None:
+    body = "async def h():\n    match await get('a'):\n        case Ok(v): return v\n"
+    assert _unhandled(body) == [
+        "`Gone` from `get` matches no `case`",
+        "`Denied` from `get` matches no `case`",
+    ]
+
+
+def test_unhandled_error_guarded_case_does_not_count() -> None:
+    body = (
+        "def h(x):\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(Gone()) if x: return 410\n        case Err(Denied()): return 403\n"
+        "        case _: return 500\n"
+    )
+    assert _unhandled(body) == ["`Gone` from `get` falls to the catch-all `case`"]
+
+
+def test_unhandled_error_constrained_class_pattern_does_not_count() -> None:
+    body = (
+        "def h():\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(Gone(args=('special',))): return 410\n"
+        "        case Err(Denied(code=_)): return 403\n        case Err(e): return 500\n"
+    )
+    assert _unhandled(body) == [
+        "`Gone` from `get` falls to the catch-all `case`",
+        "`Denied` from `get` falls to the catch-all `case`",
+    ]
+
+
+def test_unhandled_error_guarded_only_case_still_checked() -> None:
+    body = (
+        "def h(flag):\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(Gone()) if flag: return 410\n        case Err(e): return 500\n"
+    )
+    assert _unhandled(body) == [
+        "`Gone` from `get` falls to the catch-all `case`",
+        "`Denied` from `get` falls to the catch-all `case`",
+    ]
+
+
+def test_unhandled_error_unions_assignments_from_every_branch() -> None:
+    defs = NARROW
+    body = (
+        "def h(flag):\n    if flag:\n        r = get('a')\n    else:\n        r = narrow()\n"
+        "    match r:\n        case Ok(v): return v\n        case Err(Gone()): return 410\n"
+    )
+    assert _unhandled(defs + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_through_annotated_assignment() -> None:
+    body = (
+        "def h():\n    r: Result[int, Gone | Denied] = get('a')\n    match r:\n"
+        "        case Ok(v): return v\n        case Err(Gone()): return 410\n"
+    )
+    assert _unhandled(body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_ignores_classes_inside_ok() -> None:
+    body = (
+        "def h():\n    match get('a'):\n        case Ok(int()): return 1\n"
+        "        case Ok(v): return v\n        case Err(e): return 500\n"
+    )
+    assert _unhandled(body) == []
+
+
+def test_unhandled_error_constrained_outer_err_does_not_count() -> None:
+    body = (
+        "def h():\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(error=Gone(), missing=_): return 410\n"
+        "        case Err(Denied()): return 403\n        case Err(e): return 500\n"
+    )
+    assert _unhandled(body) == ["`Gone` from `get` falls to the catch-all `case`"]
+
+
+NARROW = "\ndef narrow() -> Result[int, Gone]:\n    return Ok(1)\n"
+GONE_ONLY = "    match r:\n        case Ok(v): return v\n        case Err(Gone()): return 410\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # overwritten before the match
+        "def h():\n    r = get('a')\n    r = narrow()\n" + GONE_ONLY,
+        # the wide branch returns, so only narrow() reaches the match
+        "def h(flag):\n    if flag:\n        r = get('a')\n        return 0\n"
+        "    r = narrow()\n" + GONE_ONLY,
+        # an exclusive branch elsewhere: get() is matched in its own branch
+        "def h(flag):\n    if flag:\n        r = get('a')\n        return r\n"
+        "    else:\n        r = narrow()\n" + GONE_ONLY,
+    ],
+)
+def test_unhandled_error_only_reaching_assignments(body: str) -> None:
+    assert _unhandled(NARROW + body) == []
+
+
+def test_unhandled_error_assignment_in_loop_reaches_match() -> None:
+    body = (
+        "def h(xs):\n    r = narrow()\n    for x in xs:\n        r = get(x)\n"
+        "        if x: break\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_handler_sees_assignment_before_raise() -> None:
+    body = (
+        "def h():\n    r = narrow()\n    try:\n        r = get('a')\n        raise ValueError()\n"
+        "    except ValueError:\n        pass\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_checked_in_finally_after_return() -> None:
+    body = (
+        "def h():\n    try:\n        r = get('a')\n        return 0\n    finally:\n"
+        + GONE_ONLY.replace("\n    ", "\n        ").replace("    match", "        match", 1)
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_exhaustive_match_replaces_value() -> None:
+    body = (
+        "def h(x):\n    r = get('a')\n    match x:\n        case 1:\n            r = narrow()\n"
+        "        case _:\n            r = narrow()\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == []
+
+
+def test_unhandled_error_finally_assignment_follows_break() -> None:
+    body = (
+        "def h(xs):\n    r = narrow()\n    for x in xs:\n        try:\n            break\n"
+        "        finally:\n            r = get(x)\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_finally_return_cancels_break() -> None:
+    body = (
+        "def h(xs):\n    r = narrow()\n    for x in xs:\n        r = get(x)\n        try:\n"
+        "            break\n        finally:\n            return 0\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == []
+
+
+def test_unhandled_error_chained_assignment() -> None:
+    body = "def h():\n    r = saved = get('a')\n" + GONE_ONLY
+    assert _unhandled(body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_tuple_assignment_replaces_value() -> None:
+    body = "def h():\n    r = get('a')\n    r, x = (1, 2)\n" + GONE_ONLY
+    assert _unhandled(body) == []
+
+
+def test_unhandled_error_nested_finally() -> None:
+    body = (
+        "def h():\n    try:\n        try:\n            r = get('a')\n        finally:\n"
+        "            pass\n    finally:\n        pass\n" + GONE_ONLY
+    )
+    assert _unhandled(body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_inner_finally_raise_reaches_outer_finally() -> None:
+    inner = "            r = get('a')\n            raise ValueError()\n"
+    outer_finally = GONE_ONLY.replace("    ", "        ")
+    body = (
+        "def h():\n    r = narrow()\n    try:\n        try:\n"
+        + inner
+        + "        finally:\n            pass\n    finally:\n"
+        + outer_finally
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_subscript_write_keeps_value() -> None:
+    body = "def h(cache):\n    r = get('a')\n    cache[id(r)] = 1\n    r.note = 1\n" + GONE_ONLY
+    assert _unhandled(body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_walrus_rebinds() -> None:
+    body = (
+        "def h():\n    r = narrow()\n    if (r := get('a')) is not None:\n        pass\n"
+        + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "flag and (r := narrow())",
+        "(r := narrow()) if flag else None",
+        "list((r := narrow()) for _ in [])",
+        "[(r := narrow()) for _ in xs]",
+        "None if flag else (r := narrow())",
+    ],
+)
+def test_unhandled_error_conditional_walrus_keeps_old_value(expr: str) -> None:
+    body = f"def h(flag, xs):\n    r = get('a')\n    {expr}\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_conditional_walrus_adds_new_value() -> None:
+    body = "def h(flag):\n    r = narrow()\n    flag and (r := get('a'))\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_nested_walrus_outer_wins() -> None:
+    defs = NARROW.replace("def narrow()", "def narrow(x=None)")
+    body = "def h():\n    (r := narrow(r := get('a')))\n" + GONE_ONLY
+    assert _unhandled(defs + body) == []
+
+
+def test_unhandled_error_lambda_default_walrus_runs() -> None:
+    body = "def h():\n    r = narrow()\n    f = lambda x=(r := get('a')): x\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_lambda_body_walrus_skipped() -> None:
+    body = "def h():\n    r = narrow()\n    f = lambda: [(r := get('a'))]\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == []
+
+
+def test_unhandled_error_match_guard_walrus_binds() -> None:
+    body = (
+        "def h(x):\n    r = narrow()\n    match x:\n"
+        "        case _ if (r := get('a')) is not None:\n            pass\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_chained_comparison_walrus_is_conditional() -> None:
+    body = "def h(a, b):\n    r = get('a')\n    a > b > (r := narrow())\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_first_comparison_walrus_always_runs() -> None:
+    body = "def h(a):\n    r = get('a')\n    a > (r := narrow())\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == []
+
+
+def test_unhandled_error_wildcard_guard_always_rebinds() -> None:
+    body = (
+        "def h(x):\n    r = get('a')\n    match x:\n"
+        "        case _ if (r := narrow()) is None:\n            pass\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == []
+
+
+def test_unhandled_error_refutable_guard_keeps_old_value() -> None:
+    body = (
+        "def h(x):\n    r = get('a')\n    match x:\n"
+        "        case 1 if (r := narrow()) is None:\n            pass\n" + GONE_ONLY
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+@pytest.mark.parametrize(
+    "stmt",
+    [
+        "def f(x=(r := get('a'))):\n        pass\n",
+        "class C((r := get('a')).__class__):\n        pass\n",
+        "with open(r := get('a')):\n        pass\n",
+    ],
+)
+def test_unhandled_error_walrus_evaluated_at_definition(stmt: str) -> None:
+    body = "def h():\n    r = narrow()\n    " + stmt + GONE_ONLY
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_assert_walrus_is_conditional() -> None:
+    body = "def h():\n    r = get('a')\n    assert (r := narrow())\n" + GONE_ONLY
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_handler_sees_walrus_before_raise_in_same_statement() -> None:
+    body = (
+        "def h(f):\n    r = narrow()\n    try:\n        f(r := get('a'))\n"
+        "    except ValueError:\n        "
+        + GONE_ONLY.replace("\n    ", "\n        ").strip()
+        + "\n"
+    )
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+ONLY_DENIED = "\ndef only_denied() -> Result[int, Denied]:\n    return Ok(1)\n"
+DENIED_ONLY = "    match r:\n        case Ok(v): return v\n        case Err(Denied()): return 403\n"
+
+
+def test_unhandled_error_while_true_exits_only_by_break() -> None:
+    body = (
+        "def h():\n    r = get('a')\n    while True:\n        r = only_denied()\n        break\n"
+        + DENIED_ONLY
+    )
+    assert _unhandled(ONLY_DENIED + body) == []
+
+
+def test_unhandled_error_suppress_keeps_earlier_value() -> None:
+    body = (
+        "def h():\n    r = get('a')\n    with contextlib.suppress(ValueError):\n"
+        "        r = only_denied()\n" + DENIED_ONLY
+    )
+    assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]
+
+
+def test_unhandled_error_plain_with_replaces_value() -> None:
+    body = (
+        "def h(lock):\n    r = get('a')\n    with lock:\n        r = only_denied()\n" + DENIED_ONLY
+    )
+    assert _unhandled(ONLY_DENIED + body) == []
+
+
+def test_unhandled_error_generator_walrus_may_run() -> None:
+    body = "def h(xs):\n    r = only_denied()\n    any((r := get(x)) for x in xs)\n" + DENIED_ONLY
+    assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]
+
+
+def test_unhandled_error_closure_reads_enclosing_value() -> None:
+    inner = DENIED_ONLY.replace("    ", "        ")
+    body = "def h():\n    r = get('a')\n    def g():\n" + inner + "    return g\n"
+    assert _unhandled(body) == ["`Gone` from `get` matches no `case`"]
+
+
+def test_unhandled_error_closure_local_shadows_enclosing() -> None:
+    inner = "        r = only_denied()\n" + DENIED_ONLY.replace("    ", "        ")
+    body = "def h():\n    r = get('a')\n    def g():\n" + inner + "    return g\n"
+    assert _unhandled(ONLY_DENIED + body) == []
+
+
+def test_unhandled_error_module_and_class_level_match() -> None:
+    match = "match get('a'):\n    case Ok(v): pass\n    case Err(Denied()): pass\n"
+    in_class = "class C:\n" + "".join("    " + line + "\n" for line in match.splitlines())
+    assert _unhandled(match + in_class) == ["`Gone` from `get` matches no `case`"] * 2
+
+
+def test_unhandled_error_aliased_err() -> None:
+    body = (
+        "from errpath import Err as E\n\ndef h():\n    match get('a'):\n"
+        "        case Ok(v): return v\n        case E(Gone()): return 1\n"
+        "        case E(Denied()): return 2\n"
+    )
+    assert _unhandled(body) == []
+
+
+@pytest.mark.parametrize(
+    ("stmt", "expected"),
+    [
+        ("d[(r := get('a'))] += (r := only_denied())", []),
+        ("d[(r := only_denied())] += (r := get('a'))", ["`Gone` from `get` matches no `case`"]),
+    ],
+)
+def test_unhandled_error_augassign_target_runs_first(stmt: str, expected: list[str]) -> None:
+    body = f"def h(d):\n    {stmt}\n" + DENIED_ONLY
+    assert _unhandled(ONLY_DENIED + body) == expected
+
+
+def test_unhandled_error_nested_loops_stay_fast() -> None:
+    import time
+
+    loops = "".join("    " * (i + 1) + f"for x{i} in xs:\n" for i in range(30))
+    body = "def h(xs):\n    r = get('a')\n" + loops + "    " * 31 + "pass\n" + GONE_ONLY
+    start = time.perf_counter()
+    assert _unhandled(body) == ["`Denied` from `get` matches no `case`"]
+    assert time.perf_counter() - start < 1
+
+
+def test_unhandled_error_walrus_subject() -> None:
+    body = GONE_ONLY.replace("match r:", "match (r := get('a')):")
+    assert _unhandled("def h():\n" + body) == ["`Denied` from `get` matches no `case`"]
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "    with open(xs) as r:\n        pass\n",
+        "    try:\n        pass\n    except Exception as r:\n        return 0\n    del r\n",
+        "    r += 1\n",
+        "    import r\n",
+    ],
+)
+def test_unhandled_error_other_rebinds_clear_value(rebind: str) -> None:
+    body = "def h(xs):\n    r = get('a')\n" + rebind + GONE_ONLY
+    assert _unhandled(body) == []
+
+
+def test_unhandled_error_loop_variable_replaces_value_in_body() -> None:
+    inner = GONE_ONLY.replace("\n    ", "\n        ").replace("    match", "        match", 1)
+    body = "def h(xs):\n    r = get('a')\n    for r in xs:\n" + inner
+    assert _unhandled(body) == []
+
+
+def test_unhandled_error_empty_for_keeps_value() -> None:
+    body = "def h(xs):\n    r = get('a')\n    for r in xs:\n        pass\n" + GONE_ONLY
+    # the loop may not run, so get()'s value can still reach the match
+    assert _unhandled(body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_review_flags_new_error_missing_from_boundary_match(tmp_path: Path) -> None:
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    handler = (
+        "\ndef handle():\n    match get('a'):\n        case Ok(v): return v\n"
+        "        case Err(Gone()): return 410\n        case Err(e): return 500\n"
+    )
+    (base / "m.py").write_text(UNHANDLED_DEFS.replace("Gone | Denied", "Gone") + handler)
+    (head / "m.py").write_text(UNHANDLED_DEFS + handler)
+    review = compare_paths(base, head)
+    assert [nf.finding.message for nf in review.new_findings] == [
+        "`Denied` from `get` falls to the catch-all `case`"
+    ]
+    assert review.risk == "moderate"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # a generator not consumed yet: its walrus hasn't run
+        "def h(xs):\n    r = narrow()\n    deferred = ((r := get('a')) for _ in xs)\n" + GONE_ONLY,
+        # iter() doesn't run the generator either
+        "def h(xs):\n    r = narrow()\n    deferred = iter((r := get('a')) for _ in xs)\n"
+        + GONE_ONLY,
+        # suppress(ValueError) doesn't revive a return, or a raise it doesn't swallow
+        "def h():\n    r = narrow()\n    with suppress(ValueError):\n        r = get('a')\n"
+        "        return 0\n" + GONE_ONLY,
+        "def h():\n    r = narrow()\n    with suppress(ValueError):\n        r = get('a')\n"
+        "        raise TypeError()\n" + GONE_ONLY,
+    ],
+)
+def test_unhandled_error_dead_paths_stay_dead(body: str) -> None:
+    assert _unhandled(NARROW + body) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # consumed at once by the call
+        "def h(xs):\n    r = narrow()\n    any((r := get('a')) for _ in xs)\n" + GONE_ONLY,
+        # a for loop, star-unpacking and a comprehension run it too
+        "def h(xs):\n    r = narrow()\n    for v in ((r := get('a')) for _ in xs):\n        pass\n"
+        + GONE_ONLY,
+        "def h(xs):\n    r = narrow()\n    print(*((r := get('a')) for _ in xs))\n" + GONE_ONLY,
+        "def h(xs):\n    r = narrow()\n    [*((r := get('a')) for _ in xs)]\n" + GONE_ONLY,
+        "def h(xs):\n    r = narrow()\n    [v for v in ((r := get('a')) for _ in xs)]\n"
+        + GONE_ONLY,
+        # a raise suppress swallows carries on after the block
+        "def h():\n    r = get('a')\n    with suppress(LookupError):\n        boom()\n"
+        "        r = narrow()\n        raise KeyError()\n" + GONE_ONLY,
+    ],
+)
+def test_unhandled_error_live_paths_still_seen(body: str) -> None:
+    assert _unhandled(NARROW + body) == ["`Denied` from `get` matches no `case`"]
+
+
+def test_unhandled_error_closure_sees_only_live_values() -> None:
+    inner = DENIED_ONLY.replace("    ", "        ")
+    # overwritten before the closure exists: get() can't reach it
+    body = (
+        "def h():\n    r = get('a')\n    r = only_denied()\n    def g():\n"
+        + inner
+        + "    return g\n"
+    )
+    assert _unhandled(ONLY_DENIED + body) == []
+    # assigned after the def: the closure may run later and see it
+    body = (
+        "def h():\n    r = only_denied()\n    def g():\n"
+        + inner
+        + "    r = get('a')\n    return g\n"
+    )
+    assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]
+
+
+def test_unhandled_error_closure_loop_variable_shadows_module() -> None:
+    inner = DENIED_ONLY.replace("    ", "        ")
+    body = "r = get('a')\n\ndef h(xs):\n    for r in xs:\n        def g():\n"
+    body += inner.replace("        ", "            ") + "    return 0\n"
+    assert _unhandled(body) == []
+
+
+def test_unhandled_error_closure_sees_its_own_default_walrus() -> None:
+    inner = DENIED_ONLY.replace("    ", "        ")
+    body = (
+        "def h():\n    r = only_denied()\n    def g(d=(r := get('a'))):\n"
+        + inner
+        + "    return g\n"
+    )
+    assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]
+
+
+def test_unhandled_error_closure_sees_walrus_in_sibling_def_header() -> None:
+    inner = DENIED_ONLY.replace("    ", "        ")
+    # the default is the enclosing function's only binding of r: it shadows the module's
+    body = (
+        "r = only_denied()\n\ndef h():\n    def g(d=(r := get('a'))):\n" + inner + "    return g\n"
+    )
+    assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]
+    # a sibling def's default rebinds r after g exists
+    body = (
+        "def h():\n    r = only_denied()\n    def g():\n"
+        + inner
+        + "    def k(d=(r := get('a'))):\n        pass\n    return g\n"
+    )
+    assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]

@@ -1,4 +1,4 @@
-"""Ok / Err Result type inspired by Rust and safe-result."""
+"""Ok / Err Result type."""
 
 from __future__ import annotations
 

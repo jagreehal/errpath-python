@@ -110,7 +110,7 @@ async def main() -> None:
             print("answer:", text)
         case Err(UsageLimitExceeded() as error):
             print("over budget:", error)  # e.g. map to HTTP 429
-        case Err(error):
+        case Err(UnexpectedModelBehavior() as error):
             print("model misbehaved:", error)  # e.g. map to HTTP 502
 
 
