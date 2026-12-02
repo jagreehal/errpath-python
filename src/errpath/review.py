@@ -335,7 +335,7 @@ def _risk(review: Review) -> Risk:
         return Risk.HIGH
     if any(nf.finding.rule == "no-swallow" for nf in review.new_findings):
         return Risk.HIGH
-    if review.functions or review.new_unanalysed:
+    if review.functions or review.new_unanalysed or review.new_findings:
         return Risk.MODERATE
     return Risk.LOW
 

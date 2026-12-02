@@ -1,4 +1,4 @@
-"""Checkout railway — mirror of the Rust errpath place_order example."""
+"""Checkout railway: place_order and the steps that can fail."""
 
 from __future__ import annotations
 

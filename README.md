@@ -235,6 +235,7 @@ What it flags:
 | --- | --- | --- |
 | New crash point (`no-panic`) | `.unwrap()` outside `@safe` | raises instead of returning `Err` |
 | Ignored error (`no-swallow`) | `_ = charge(card)`, or `charge(card)` on its own line | the failure vanishes |
+| Unhandled error (`unhandled-error`) | a new error type has no `case` in a `match` on the result | it falls to a catch-all `case` (often a 500) or to nothing |
 | Changed error path | a step added, removed or moved out of a `try` | callers can now see different errors |
 
 Risk is `low`, `moderate` or `high`.

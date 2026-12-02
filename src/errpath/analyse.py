@@ -14,6 +14,7 @@ from errpath.ir import (
     NO_PANIC,
     NO_SWALLOW,
     SCHEMA_VERSION,
+    UNHANDLED_ERROR,
     Arm,
     Block,
     Branch,
@@ -302,6 +303,584 @@ def _handler_types(handler: ast.ExceptHandler) -> tuple[list[str], bool]:
     return names, bool(set(names) & _CATCH_ALL)
 
 
+def _callee_error(call: ast.Call, signatures: dict[str, str], modules: set[str]) -> str | None:
+    """Error type when ``call`` is a known Result-returning callee, else None."""
+    func = call.func
+    if isinstance(func, ast.Name):
+        return signatures.get(func.id)
+    if isinstance(func, ast.Attribute):
+        if f".{func.attr}" in signatures:
+            return signatures[f".{func.attr}"]
+        root = _attr_root(func.value)
+        if isinstance(root, ast.Name) and root.id in modules:
+            return signatures.get(func.attr)
+    return None
+
+
+def _own_nodes(fn: _Scope) -> Iterator[ast.AST]:
+    """Every node in ``fn``'s body, not descending into nested functions, classes or lambdas,
+    except for what they evaluate here when defined: decorators, defaults, bases."""
+    todo: list[ast.AST] = list(fn.body)
+    while todo:
+        node = todo.pop()
+        yield node
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            todo.extend(_header_exprs(node))
+        elif isinstance(node, ast.Lambda):
+            todo.extend(d for d in [*node.args.defaults, *node.args.kw_defaults] if d)
+        else:
+            todo.extend(ast.iter_child_nodes(node))
+
+
+def _combine(parts: Iterable[tuple[list[str], bool]]) -> tuple[list[str], bool]:
+    names: list[str] = []
+    any_err = False
+    for n, a in parts:
+        names += n
+        any_err |= a
+    return names, any_err
+
+
+def _err_arg(pattern: ast.MatchClass) -> tuple[bool, ast.pattern | None]:
+    """(whether an ``Err(...)`` pattern can match every Err, the pattern on its error).
+
+    ``Err`` has one field, ``error``: any other keyword, or a second argument, can't match an
+    ordinary Err.
+    """
+    kwds = dict(zip(pattern.kwd_attrs, pattern.kwd_patterns, strict=True))
+    inner = [*pattern.patterns, *kwds.values()]
+    if set(kwds) - {"error"} or len(inner) > 1 or (pattern.patterns and kwds):
+        return False, None
+    return True, inner[0] if inner else None
+
+
+def _err_aliases(tree: ast.AST) -> set[str]:
+    """Names ``Err`` goes by in a module: ``Err``, and ``E`` after ``from errpath import Err as E``."""
+    return {"Err"} | {
+        a.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "errpath"
+        for a in node.names
+        if a.name == "Err" and a.asname
+    }
+
+
+def _case_errors(pattern: ast.pattern, errs: set[str]) -> tuple[list[str], bool]:
+    """(error classes a top-level ``case`` pattern names, whether it takes any error)."""
+    if isinstance(pattern, ast.MatchOr):
+        return _combine(_case_errors(p, errs) for p in pattern.patterns)
+    if isinstance(pattern, ast.MatchAs):  # `case _`, `case r`, `case Err(...) as r`
+        return ([], True) if pattern.pattern is None else _case_errors(pattern.pattern, errs)
+    if isinstance(pattern, ast.MatchClass) and _ann_name(pattern.cls) in errs:
+        whole, inner = _err_arg(pattern)
+        if not whole:
+            return [], False
+        return _inner_errors(inner) if inner else ([], True)
+    return [], False  # `case Ok(...)`
+
+
+def _inner_errors(pattern: ast.pattern) -> tuple[list[str], bool]:
+    """The same, for the pattern inside ``Err(...)``."""
+    if isinstance(pattern, ast.MatchOr):
+        return _combine(map(_inner_errors, pattern.patterns))
+    if isinstance(pattern, ast.MatchAs):  # `Err(e)`, `Err(_)`, `Err(X() as e)`
+        return ([], True) if pattern.pattern is None else _inner_errors(pattern.pattern)
+    # Only a bare `X()` handles every X: `X(args=('a',))` constrains it, and even `X(code=_)` or
+    # `X(_)` fails on an X without that attribute or __match_args__.
+    if (
+        isinstance(pattern, ast.MatchClass)
+        and (cls := _ann_name(pattern.cls))
+        and not pattern.patterns
+        and not pattern.kwd_patterns
+    ):
+        return [cls], False
+    return [], False  # a literal, value or constrained pattern handles only some errors
+
+
+def _names_error(pattern: ast.pattern, errs: set[str]) -> bool:
+    """An ``Err(...)`` in the pattern mentions an error class, so its ``match`` enumerates errors."""
+    return any(
+        isinstance(q, ast.MatchClass) and _ann_name(q.cls) not in {"Ok", *errs}
+        for p in ast.walk(pattern)
+        if isinstance(p, ast.MatchClass) and _ann_name(p.cls) in errs
+        for sub in [*p.patterns, *p.kwd_patterns]
+        for q in ast.walk(sub)
+    )
+
+
+_Scope = ast.FunctionDef | ast.AsyncFunctionDef | ast.Module | ast.ClassDef
+
+
+def _params(fn: _Scope) -> set[str]:
+    if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+        return set()
+    a = fn.args
+    every = [*a.posonlyargs, *a.args, *a.kwonlyargs, *filter(None, [a.vararg, a.kwarg])]
+    return {arg.arg for arg in every}
+
+
+def _binds(scope: _Scope, name: str) -> bool:
+    """``scope`` binds ``name`` somewhere, so a nested function's ``name`` is this scope's."""
+    if name in _params(scope):
+        return True
+    for node in _own_nodes(scope):
+        if isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            hit = any(name in _bound_names(t) for t in targets)
+        elif isinstance(node, ast.For | ast.AsyncFor):
+            hit = name in _bound_names(node.target)
+        elif isinstance(node, ast.withitem):
+            hit = node.optional_vars is not None and name in _bound_names(node.optional_vars)
+        elif isinstance(node, ast.ExceptHandler):
+            hit = node.name == name
+        elif isinstance(node, ast.match_case):
+            hit = name in _pattern_names(node.pattern)
+        elif isinstance(node, ast.NamedExpr):
+            hit = node.target.id == name
+        else:
+            hit = isinstance(node, ast.stmt) and name in _simple_binds(node)
+        if hit:
+            return True
+    return False
+
+
+def _defining_stmt(scope: _Scope, inner: _Scope) -> ast.stmt | None:
+    """The ``def``/``class`` statement in ``scope`` that creates ``inner`` (or holds it)."""
+    for node in _own_nodes(scope):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and any(
+            n is inner for n in ast.walk(node)
+        ):
+            return node
+    return None
+
+
+def _closure_values(scope: _Scope, inner: _Scope, name: str) -> list[ast.expr]:
+    """Values of ``name`` in ``scope`` a closure created there may see when it runs: what
+    reaches its ``def``, and what is assigned after it, since the closure may run later."""
+    stmt = _defining_stmt(scope, inner)
+    if stmt is None:
+        return []
+    values, _ = _reaching_values(scope, stmt, name, after_header=True)
+    end = stmt.end_lineno or stmt.lineno
+    for node in _own_nodes(scope):
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.lineno > end and any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                values.append(node.value)
+        elif isinstance(node, ast.NamedExpr) and node.target.id == name and node.lineno > end:
+            values.append(node.value)
+    return values
+
+
+def _match_subject_calls(stmt: ast.Match, fn: _Scope, enclosing: list[_Scope]) -> list[ast.Call]:
+    """The calls whose Result a ``match`` may inspect: ``match f(x)``, or each
+    ``r = f(x)`` that can reach ``match r``, here or, for a variable this function reads
+    from an enclosing function or the module, there."""
+    subject = _unawait(stmt.subject)
+    if isinstance(subject, ast.NamedExpr):  # `match (r := f(x))`
+        subject = _unawait(subject.value)
+    if isinstance(subject, ast.Call):
+        return [subject]
+    if not isinstance(subject, ast.Name):
+        return []
+    values, unbound = _reaching_values(fn, stmt, subject.id)
+    declared = any(
+        isinstance(n, ast.Global | ast.Nonlocal) and subject.id in n.names for n in _own_nodes(fn)
+    )
+    local = (bool(values) or subject.id in _params(fn)) and not declared
+    if unbound and not local:  # a free variable: the innermost enclosing scope that binds it
+        inner = fn
+        for scope in reversed(enclosing):
+            if _binds(scope, subject.id):
+                values += _closure_values(scope, inner, subject.id)
+                break
+            inner = scope
+    calls = [v for v in map(_unawait, values) if isinstance(v, ast.Call)]
+    return sorted(calls, key=lambda c: (c.lineno, c.col_offset))
+
+
+def _suppresses(expr: ast.expr) -> bool:
+    """``suppress(...)`` / ``contextlib.suppress(...)``: a with-block that can swallow a raise."""
+    if not isinstance(expr, ast.Call):
+        return False
+    f = expr.func
+    return (isinstance(f, ast.Name) and f.id == "suppress") or (
+        isinstance(f, ast.Attribute) and f.attr == "suppress"
+    )
+
+
+def _suppressed(items: list[ast.withitem]) -> list[str] | None:
+    """Exception names the ``suppress(...)`` items swallow; None when one isn't a plain name."""
+    names: list[str] = []
+    for item in items:
+        expr = item.context_expr
+        if isinstance(expr, ast.Call) and _suppresses(expr):
+            for a in expr.args:
+                if not isinstance(a, ast.Name):
+                    return None
+                names.append(a.id)
+    return names
+
+
+def _may_raise_into(s: ast.stmt, caught: list[str] | None) -> bool:
+    """Whether ``s`` can raise an exception that a handler catching ``caught`` takes
+    (None: catches anything). Bare jumps and ``return x`` can't raise; a ``raise`` of a builtin
+    exception reaches only a handler for it or a base of it."""
+    if isinstance(s, ast.Pass | ast.Break | ast.Continue | ast.Global | ast.Nonlocal):
+        return False
+    if isinstance(s, ast.Return):
+        return not (s.value is None or isinstance(s.value, ast.Constant | ast.Name))
+    if isinstance(s, ast.Raise) and caught is not None and s.exc is not None:
+        exc = s.exc.func if isinstance(s.exc, ast.Call) else s.exc
+        raised = getattr(builtins, exc.id, None) if isinstance(exc, ast.Name) else None
+        bases = [b for c in caught if isinstance(b := getattr(builtins, c, None), type)]
+        if isinstance(raised, type) and len(bases) == len(caught):
+            return issubclass(raised, tuple(bases))
+    return True
+
+
+def _bound_names(target: ast.expr) -> list[str]:
+    """Names an assignment target rebinds: ``r``, ``r, x``, ``*r``; not ``d[r]`` or ``r.x``."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Tuple | ast.List):
+        return [n for elt in target.elts for n in _bound_names(elt)]
+    if isinstance(target, ast.Starred):
+        return _bound_names(target.value)
+    return []
+
+
+# Builtins that run a generator argument (to the end, or until any/all decide) before returning.
+# Any other callee, like ``iter()``, may keep the generator for later.
+_CONSUMERS = {
+    "any",
+    "all",
+    "list",
+    "tuple",
+    "set",
+    "frozenset",
+    "dict",
+    "sum",
+    "min",
+    "max",
+    "sorted",
+}
+
+
+def _walruses(node: ast.AST, maybe: bool = False) -> Iterator[tuple[ast.NamedExpr, bool]]:
+    """Each ``:=`` evaluated with ``node``, in evaluation order, and whether it may not run.
+
+    A lambda's body runs later, if ever, so its walruses are skipped; its defaults run now.
+    """
+    if isinstance(node, ast.Lambda):
+        for d in [*node.args.defaults, *node.args.kw_defaults]:
+            if d is not None:
+                yield from _walruses(d, maybe)
+        return
+    if isinstance(node, ast.AugAssign):  # `d[k] += v`: the target's parts run first
+        yield from _walruses(node.target, maybe)
+        yield from _walruses(node.value, maybe)
+        return
+    if isinstance(node, ast.Assign | ast.AnnAssign):  # the value runs first
+        if node.value is not None:
+            yield from _walruses(node.value, maybe)
+        for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
+            yield from _walruses(t, maybe)
+        return
+    if isinstance(node, ast.Dict):  # k1, v1, k2, v2
+        for k, v in zip(node.keys, node.values, strict=True):
+            if k is not None:
+                yield from _walruses(k, maybe)
+            yield from _walruses(v, maybe)
+        return
+    if isinstance(node, ast.NamedExpr):
+        yield from _walruses(node.value, maybe)
+        yield node, maybe
+        return
+    if isinstance(node, ast.BoolOp):  # only the first operand surely runs
+        yield from _walruses(node.values[0], maybe)
+        for v in node.values[1:]:
+            yield from _walruses(v, True)
+        return
+    if isinstance(node, ast.IfExp):
+        yield from _walruses(node.test, maybe)
+        yield from _walruses(node.body, True)
+        yield from _walruses(node.orelse, True)
+        return
+    if isinstance(node, ast.Call):  # `any(... for ...)`: a known consumer runs it now
+        yield from _walruses(node.func, maybe)
+        f = node.func
+        consumes = (isinstance(f, ast.Name) and f.id in _CONSUMERS) or (
+            isinstance(f, ast.Attribute) and f.attr == "join"
+        )
+        for a in [*node.args, *(k.value for k in node.keywords)]:
+            yield from _iterated(a, maybe) if consumes else _walruses(a, maybe)
+        return
+    # iterating runs a generator now: `for x in g`, `*g`, `yield from g`, `[y for y in g]`
+    if isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+        yield from _iterated(node.iter, maybe)
+        yield from _walruses(node.target, maybe)
+        for cond in node.ifs if isinstance(node, ast.comprehension) else []:
+            yield from _walruses(cond, maybe)
+        return
+    if isinstance(node, ast.Starred | ast.YieldFrom):
+        yield from _iterated(node.value, maybe)
+        return
+    if isinstance(node, ast.GeneratorExp):  # not consumed yet: only its first iterable runs now
+        yield from _walruses(node.generators[0].iter, maybe)
+        return
+    if isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):  # may run zero times
+        for child in ast.iter_child_nodes(node):
+            yield from _walruses(child, True)
+        return
+    if isinstance(node, ast.Assert):  # python -O skips the whole statement
+        yield from _walruses(node.test, True)
+        if node.msg:
+            yield from _walruses(node.msg, True)
+        return
+    if isinstance(node, ast.Compare):  # `a < b < c` stops at the first false comparison
+        yield from _walruses(node.left, maybe)
+        yield from _walruses(node.comparators[0], maybe)
+        for c in node.comparators[1:]:
+            yield from _walruses(c, True)
+        return
+    for child in ast.iter_child_nodes(node):
+        yield from _walruses(child, maybe)
+
+
+def _iterated(node: ast.expr, maybe: bool) -> Iterator[tuple[ast.NamedExpr, bool]]:
+    """Walruses run when ``node`` is iterated to the end: a generator's body, zero or more times."""
+    if isinstance(node, ast.GeneratorExp):
+        for child in ast.iter_child_nodes(node):
+            yield from _walruses(child, True)
+    else:
+        yield from _walruses(node, maybe)
+
+
+def _header_exprs(s: ast.stmt) -> list[ast.AST]:
+    """What a statement evaluates before (or instead of) its body: a simple statement whole."""
+    if isinstance(s, ast.If | ast.While):
+        return [s.test]
+    if isinstance(s, ast.For | ast.AsyncFor):  # _walruses reads only its iter and target
+        return [s]
+    if isinstance(s, ast.Match):
+        return [s.subject]
+    if isinstance(s, ast.FunctionDef | ast.AsyncFunctionDef):  # run at `def` time, body later
+        return [*s.decorator_list, *s.args.defaults, *filter(None, s.args.kw_defaults)]
+    if isinstance(s, ast.ClassDef):  # the class body is its own scope
+        return [*s.decorator_list, *s.bases, *s.keywords]
+    if isinstance(s, ast.Try | ast.TryStar | ast.With | ast.AsyncWith):
+        return []  # `with` items are bound one at a time in run()
+    return [s]
+
+
+def _simple_binds(s: ast.stmt) -> list[str]:
+    """Names a statement rebinds to a value errpath can't follow."""
+    if isinstance(s, ast.Delete):
+        return [n for t in s.targets for n in _bound_names(t)]
+    if isinstance(s, ast.AugAssign):
+        return _bound_names(s.target)
+    if isinstance(s, ast.Import | ast.ImportFrom):
+        return [a.asname or a.name.split(".")[0] for a in s.names]
+    if isinstance(s, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return [s.name]
+    return []
+
+
+def _pattern_names(pattern: ast.pattern) -> list[str]:
+    """Names a ``case`` pattern captures: ``x``, ``... as x``, ``*x``, ``**x``."""
+    out: list[str] = []
+    for p in ast.walk(pattern):
+        if isinstance(p, ast.MatchAs | ast.MatchStar) and p.name:
+            out.append(p.name)
+        elif isinstance(p, ast.MatchMapping) and p.rest:
+            out.append(p.rest)
+    return out
+
+
+def _catches_everything(pattern: ast.pattern) -> bool:
+    """``case _``, ``case x``, or an or-pattern holding one: matches any subject."""
+    if isinstance(pattern, ast.MatchAs):
+        return pattern.pattern is None or _catches_everything(pattern.pattern)
+    return isinstance(pattern, ast.MatchOr) and any(map(_catches_everything, pattern.patterns))
+
+
+def _reaching_values(
+    fn: _Scope, target: ast.stmt, name: str, *, after_header: bool = False
+) -> tuple[list[ast.expr], bool]:
+    """Values assigned to ``name`` that can still be its value when ``target`` runs, and
+    whether it can be unassigned there (so, in a nested function, read from outside).
+
+    A small reaching-definitions pass over the statements: a later assignment replaces an
+    earlier one, branches and loops merge, and return/raise/break/continue end a path. Any
+    statement in a try may raise, so its handlers and finally start from every state seen
+    inside it, and finally also runs for paths that return, raise, break or continue.
+    Every other rebinding (walrus, ``for r in``, ``with ... as r``, ``except ... as r``, a
+    ``case`` capture, ``del``, ``+=``, import, def, class) replaces the value with an unknown one,
+    unless it's a walrus, whose value is known.
+    """
+    values: dict[int, ast.expr | None] = {}  # id(assignment) -> value; None: not a plain call
+    found: set[int] = set()
+    # Enclosing loops and try/finally blocks, innermost last, each collecting the states that
+    # leave it by each kind of jump. An exception leaving a try is tracked in `tries` instead.
+    control: list[tuple[str, dict[str, set[int]]]] = []
+    tries: list[
+        set[int]
+    ] = []  # states seen inside each enclosing try, where an exception may leave
+
+    catches: dict[int, list[str] | None] = {}  # id(tries entry) -> what it catches; absent: all
+
+    def record(s: ast.stmt, state: set[int]) -> None:
+        """``s`` may raise here: every enclosing try that can catch it sees ``state``."""
+        for seen in tries:
+            if _may_raise_into(s, catches.get(id(seen))):
+                seen.update(state)
+
+    def leave(kind: str, state: set[int]) -> None:
+        """Send a break/continue/return/raise to the nearest frame that handles it."""
+        for frame, exits in reversed(control):
+            if frame == "finally" or kind in exits:
+                exits[kind] |= state
+                return
+        # a return or raise outside every finally just ends the path
+
+    def bind(node: ast.AST, value: ast.expr | None) -> set[int]:
+        values[id(node)] = value
+        return {id(node)}
+
+    def walrus(exprs: list[ast.AST], state: set[int]) -> set[int]:
+        """Apply ``(r := f())`` bindings in ``exprs``, in evaluation order. One that may not run
+        (after ``and``/``or``, in a branch of ``x if c else y``, in a comprehension) adds its
+        value to the old ones instead of replacing them."""
+        for e in exprs:
+            for n, maybe in _walruses(e):  # yielded in evaluation order
+                if n.target.id == name:
+                    state = (state | bind(n, n.value)) if maybe else bind(n, n.value)
+        return state
+
+    def run(stmts: list[ast.stmt], state: set[int]) -> set[int]:
+        for s in stmts:
+            if not state:
+                return state  # this path already ended
+            if s is target and not after_header:
+                found.update(state)
+            record(s, state)
+            state = walrus(_header_exprs(s), state)
+            if (
+                s is target and after_header
+            ):  # a def's decorators and defaults ran: the closure exists
+                found.update(state)
+            record(s, state)  # the statement can still raise after its walrus ran
+            if isinstance(s, ast.Assign | ast.AnnAssign) and s.value is not None:
+                targets = s.targets if isinstance(s, ast.Assign) else [s.target]
+                if any(name in _bound_names(t) for t in targets):  # `r = s = f()`, `r, x = ...`
+                    direct = any(isinstance(t, ast.Name) and t.id == name for t in targets)
+                    state = bind(s, s.value if direct else None)
+            elif name in _simple_binds(s):  # del r, r += 1, import r, def r, class r
+                state = bind(s, None)
+            elif isinstance(s, ast.If):
+                state = run(s.body, state) | run(s.orelse, state)
+            elif isinstance(s, ast.For | ast.AsyncFor | ast.While):
+                exits: dict[str, set[int]] = {"break": set(), "continue": set()}
+                control.append(("loop", exits))
+                if isinstance(s, ast.While):
+                    entry = lambda st: walrus([s.test], st)  # noqa: E731, B023
+                else:  # each iteration rebinds the loop variable first
+                    rebinds = name in _bound_names(s.target)
+                    entry = (lambda _: bind(s, None)) if rebinds else (lambda st: st)  # noqa: B023
+                start = state if isinstance(s, ast.While) else entry(state)  # test ran above
+                first = run(s.body, start) | exits["continue"]
+                # the back edge; skipped when it brings nothing new, which keeps nested loops linear
+                again_in = entry(state | first)
+                again = run(s.body, again_in) | exits["continue"] if again_in - start else set()
+                forever = (
+                    isinstance(s, ast.While)
+                    and isinstance(s.test, ast.Constant)
+                    and bool(s.test.value)
+                )
+                if forever:  # `while True` leaves only by break
+                    done = set()
+                elif isinstance(s, ast.While):
+                    done = entry(state | first | again)
+                else:
+                    done = state | first | again
+                control.pop()
+                state = run(s.orelse, done) | exits["break"]
+            elif isinstance(s, ast.Try | ast.TryStar):
+                jumps: dict[str, set[int]] = {
+                    k: set() for k in ("break", "continue", "return", "raise")
+                }
+                if s.finalbody:
+                    control.append(("finally", jumps))
+                in_body: set[int] = set()
+                tries.append(in_body)
+                body = run(s.body, state)
+                tries.pop()
+                in_rest: set[int] = set()  # orelse and handlers can raise too
+                tries.append(in_rest)
+                out = run(s.orelse, body)
+                for handler in s.handlers:
+                    # `except E as r` rebinds r, and Python deletes it after the handler
+                    start = bind(handler, None) if handler.name == name else in_body
+                    out |= run(handler.body, start)
+                tries.pop()
+                if s.finalbody:
+                    control.pop()
+                    # finally runs on every way out; what survives it continues that way out
+                    raised = run(s.finalbody, in_body | in_rest | jumps.pop("raise"))
+                    for seen in tries:
+                        seen.update(raised)
+                    leave("raise", raised)
+                    for kind, states in jumps.items():
+                        if states:
+                            leave(kind, run(s.finalbody, states))
+                    state = run(s.finalbody, out)
+                else:
+                    state = out
+            elif isinstance(s, ast.With | ast.AsyncWith):
+                for item in s.items:  # ctx1, as1, ctx2, as2, ...
+                    state = walrus([item.context_expr], state)
+                    for seen in tries:
+                        seen.update(state)
+                    if item.optional_vars and name in _bound_names(item.optional_vars):
+                        state = bind(item, None)
+                # contextlib.suppress swallows the exceptions it names; other context managers pass them on
+                if any(_suppresses(item.context_expr) for item in s.items):
+                    in_with: set[int] = set()
+                    catches[id(in_with)] = _suppressed(s.items)
+                    tries.append(in_with)
+                    state = run(s.body, state)
+                    tries.pop()
+                    state |= in_with  # the body raised what it suppresses, then carried on
+                else:
+                    state = run(s.body, state)
+            elif isinstance(s, ast.Match):
+                out: set[int] = set()
+                falls = set(state)  # reaching the next case: no earlier case took the subject
+                for case in s.cases:
+                    captures = name in _pattern_names(case.pattern)
+                    entry = bind(case, None) if captures else falls
+                    if case.guard is not None:  # a guard runs, and binds, before the body
+                        entry = walrus([case.guard], entry)
+                    out |= run(case.body, entry)
+                    if case.guard is None and _catches_everything(case.pattern):
+                        falls = set()
+                        break
+                    if case.guard is not None:  # the guard ran and failed, or never ran
+                        always = _catches_everything(case.pattern)
+                        falls = entry if always else falls | entry
+                state = out | falls
+            elif isinstance(s, ast.Raise):
+                return set()  # its state reached `tries` above
+            elif isinstance(s, ast.Return | ast.Break | ast.Continue):
+                leave(type(s).__name__.lower(), state)
+                return set()
+        return state
+
+    run(fn.body, {-1})
+    return [v for k in sorted(found) if (v := values.get(k)) is not None], -1 in found
+
+
 class _BodyWalker:
     def __init__(
         self,
@@ -327,17 +906,7 @@ class _BodyWalker:
         self.seen: set[int] = set()  # ids of the Result calls the walker modelled
 
     def _callee_error(self, call: ast.Call) -> str | None:
-        """Error type when ``call`` is a known Result-returning callee, else None."""
-        func = call.func
-        if isinstance(func, ast.Name):
-            return self.signatures.get(func.id)
-        if isinstance(func, ast.Attribute):
-            if f".{func.attr}" in self.signatures:
-                return self.signatures[f".{func.attr}"]
-            root = _attr_root(func.value)
-            if isinstance(root, ast.Name) and root.id in self.modules:
-                return self.signatures.get(func.attr)
-        return None
+        return _callee_error(call, self.signatures, self.modules)
 
     def walk_stmts(self, stmts: list[ast.stmt]) -> list[Node]:
         nodes: list[Node] = []
@@ -451,7 +1020,7 @@ class _BodyWalker:
         if _is_unwrap_call(value):
             return self._unwrap_nodes(value, line)
 
-        # x = f() where f returns Result — treat as step if known Result callee
+        # x = f() where f returns Result: a step when f is a known Result callee
         if isinstance(value, ast.Call):
             if self._callee_error(value) is not None:
                 return [self._step_from_call(value, line)]
@@ -809,7 +1378,10 @@ class _FunctionExtractor(ast.NodeVisitor):
         bases: dict[str, list[str]],
         modules: set[str],
         report: Report,
+        err_names: set[str] | None = None,
     ) -> None:
+        self.err_names = err_names or {"Err"}
+        self._scopes: list[_Scope] = []  # the module, then enclosing functions, outermost first
         self.file = file
         self.module = module
         self.signatures = signatures
@@ -818,26 +1390,80 @@ class _FunctionExtractor(ast.NodeVisitor):
         self.report = report
         self._class: str | None = None
 
+    def visit_Module(self, node: ast.Module) -> None:
+        self._check_matches(node, self.module or "<module>")
+        self._scopes.append(node)
+        self.generic_visit(node)
+        self._scopes.pop()
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         prev = self._class
+        self._check_matches(node, self._qid(node.name))
         self._class = node.name
         self.generic_visit(node)
         self._class = prev
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._extract(node)
+        self._scopes.append(node)
         self.generic_visit(node)
+        self._scopes.pop()
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
         self._extract(node)
+        self._scopes.append(node)
         self.generic_visit(node)
+        self._scopes.pop()
 
     def _qid(self, name: str) -> str:
         if self._class:
             return f"{self.module}.{self._class}.{name}" if self.module else f"{self._class}.{name}"
         return f"{self.module}.{name}" if self.module else name
 
+    def _check_matches(self, node: _Scope, function: str) -> None:
+        """Flag errors a ``match`` on a Result doesn't name, so they reach a catch-all or nothing."""
+        errs = self.err_names
+        for stmt in _own_nodes(node):
+            if not isinstance(stmt, ast.Match):
+                continue
+            sources: dict[str, str] = {}  # error member -> first callee that returns it
+            for call in _match_subject_calls(stmt, node, self._scopes):
+                error = _callee_error(call, self.signatures, self.modules)
+                for member in error_members(error):
+                    sources.setdefault(member, _call_name(call) or "?")
+            if not sources:
+                continue
+            named: list[str] = []
+            catch_all = False
+            for case in stmt.cases:
+                if case.guard is not None:
+                    continue  # a guarded case may not run, so it handles nothing for sure
+                n, a = _case_errors(case.pattern, errs)
+                named += n
+                catch_all |= a
+            if catch_all and not any(_names_error(case.pattern, errs) for case in stmt.cases):
+                continue  # one generic error arm is a deliberate choice, not a missed case
+            for member, callee in sources.items():
+                if (
+                    member in _CATCH_ALL | {"Exception"}
+                    or _is_exception(member, self.bases) is False
+                ):
+                    continue
+                if any(_is_subclass(member, n, self.bases) for n in named):
+                    continue
+                where = "falls to the catch-all `case`" if catch_all else "matches no `case`"
+                self.report.findings.append(
+                    Finding(
+                        rule=UNHANDLED_ERROR,
+                        file=self.file,
+                        line=stmt.lineno,
+                        message=f"`{member}` from `{callee}` {where}",
+                        function=function,
+                    )
+                )
+
     def _extract(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        self._check_matches(node, self._qid(node.name))
         returns = parse_returns(node.returns)
         # Only analyse Result-returning or @safe functions
         in_safe = _has_safe_decorator(node)
@@ -965,6 +1591,7 @@ def analyse_source(
         bases=_collect(tree).bases if bases is None else bases,
         modules=_imported_names(tree),
         report=report,
+        err_names=_err_aliases(tree),
     )
     extractor.visit(tree)
     _count_coverage(report)
