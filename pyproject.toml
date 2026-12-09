@@ -1,13 +1,14 @@
 [project]
 name = "errpath"
-version = "0.2.0"
-description = "Result types for Python. See every error path."
+version = "0.3.0"
+description = "See every error path in your Python code: what each function can raise, as diagrams and PR reviews."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 keywords = [
-    "result",
+    "exceptions",
     "error-handling",
+    "result",
     "railway",
     "xstate",
     "machinejson",

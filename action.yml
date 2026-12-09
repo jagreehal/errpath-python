@@ -1,7 +1,7 @@
 name: 'errpath review'
 description: >-
-  Reviews how a pull request changes error propagation, recovery and panic paths
-  in Python Result code, as one sticky PR comment, inline annotations and the job summary.
+  Reviews how a pull request changes what Python functions can raise, and how errors
+  propagate and are handled, as one sticky PR comment, inline annotations and the job summary.
 author: 'Jag Reehal'
 branding:
   icon: 'git-pull-request'

@@ -1,13 +1,14 @@
 # errpath
 
-**Result types for Python. See every error path.**
+**See every error path in your Python code.**
 
-errpath lets you:
+errpath reads your code, without running it, and tells you:
 
-- return errors as values (`Ok` / `Err`), so your type checker knows every way a function can fail
-- keep the happy path readable: `@safe` stops at the first failure, with no `if` after every call
-- draw every error path of a function as a diagram, straight from your code
-- catch risky changes in pull requests: new crash points, ignored errors, changed error paths
+- what each function can raise, including what its callees let through
+- every way a function can fail, drawn as a diagram
+- what a pull request changes: a function that can now raise something new, an error that's now ignored, a call that left its `try`
+
+It works on ordinary Python: `raise`, `try` / `except`, nothing to adopt. If you also want errors in your signatures, it ships a small [`Result` type](#optional-errors-as-values) that the same analysis follows.
 
 No dependencies. Python 3.11+.
 
@@ -16,6 +17,161 @@ uv add errpath    # or: pip install errpath
 ```
 
 ---
+
+## What can this function raise?
+
+A Python signature doesn't say. Here's plain code ([examples/orders.py](examples/orders.py)):
+
+```python
+def reserve(sku: str, quantity: int) -> None:
+    if STOCK.get(sku, 0) < quantity:
+        raise OutOfStock(sku)
+    STOCK[sku] -= quantity
+
+
+def charge(card: str, amount: int) -> str:
+    if card.startswith("0000"):
+        raise CardDeclined(card)
+    return f"paid {amount}"
+
+
+def place_order(sku: str, quantity: int, card: str) -> str:
+    reserve(sku, quantity)
+    return charge(card, quantity * 100)
+
+
+def handler(event: dict[str, str]) -> tuple[int, str]:
+    try:
+        return 200, place_order(event["sku"], int(event["quantity"]), event["card"])
+    except OutOfStock:
+        return 409, "out of stock"
+```
+
+```bash
+errpath raises examples/orders.py
+```
+
+```text
+orders.reserve: OutOfStock
+orders.charge: CardDeclined
+orders.place_order: OutOfStock, CardDeclined
+orders.handler: CardDeclined
+```
+
+`handler` catches `OutOfStock`, two calls down, so only `CardDeclined` gets out of it. To see why:
+
+```bash
+errpath diagram examples/orders.py handler
+```
+
+```mermaid
+flowchart LR
+  Start(["handler"])
+  Done((Success))
+  D1{"try"}
+  R2["recover except OutOfStock"]
+  R2 --> Done
+  S3["place_order"]
+  S3 -->|ok| Done
+  S3 -->|err OutOfStock| R2
+  E4[/"CardDeclined"/]
+  S3 -->|err| E4
+  D1 -->|ok| S3
+  D1 -->|except OutOfStock| R2
+  Start --> D1
+  classDef error fill:#fdecea,stroke:#d93025,color:#a50e0e
+  class E4 error
+```
+
+The red box is what escapes. GitHub draws this for you in any README, issue or PR.
+
+errpath only knows about code it reads. It doesn't know that `int("x")` or `event["sku"]` can raise, or what a library raises: point it at your own code. See [what the analyzer follows](#what-the-analyzer-follows).
+
+---
+
+## Catch risky changes in pull requests
+
+Say a PR adds one `raise` to `charge`:
+
+```diff
++    if card.endswith("/20"):
++        raise CardExpired(card)
+```
+
+The tests still pass. `errpath review` compares the error paths before and after, and posts what that line means for every caller:
+
+> ## Error path review: moderate risk
+>
+> 3 function(s) changed, 0 new finding(s), risk=moderate
+>
+> ### `shop.orders.charge`
+>
+> - can now raise `CardExpired`
+> - added fork `if card.endswith('/20')`
+> - added panic `raise CardExpired`
+>
+> ### `shop.orders.handler`
+>
+> - can now raise `CardExpired`
+> - step `place_order (caught: OutOfStock -> except OutOfStock)` now fails with `CardDeclined | CardExpired | OutOfStock` (was `CardDeclined | OutOfStock`)
+>
+> ### `shop.orders.place_order`
+>
+> - can now raise `CardExpired`
+> - step `charge` now fails with `CardDeclined | CardExpired` (was `CardDeclined`)
+>
+> ▶ Diagram
+
+What it reports:
+
+| Change | Example | Risk |
+| --- | --- | --- |
+| Changed error path | a function can now raise something new; a step added, removed or moved out of a `try` | moderate |
+| Unhandled error (`unhandled-error`) | a new error type has no `case` in a `match` on a `Result` | moderate |
+| New crash point (`no-panic`) | `.unwrap()` on a `Result` outside `@safe`: it raises instead of returning `Err` | high |
+| Ignored error (`no-swallow`) | `_ = charge(card)`, or `charge(card)` on its own line, where `charge` returns a `Result` | high |
+
+A plain `raise` is ordinary Python, so it is a changed path, never a finding. The findings are about `Result` code.
+
+### Crash points you mean
+
+Sometimes raising is the point: an AWS Step Functions task only retries or catches when the handler raises, so its `.unwrap()` has to. Say so, and why:
+
+```python
+def handler(event: dict) -> dict:
+    pages = load_pdf(event["pdf"]).unwrap()  # errpath: allow Step Functions catches the exception
+    return {"pages": pages}
+```
+
+`# errpath: allow <reason>` goes on the line (or any line of the statement), or on its own line just above. The review still shows it, under "Allowed" with your reason, but it no longer counts as a finding, so it doesn't make the risk `high` or fail `fail-on: high`. Delete the comment and the finding comes back as new.
+
+### GitHub Action
+
+```yaml
+name: errpath
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write # to post the review comment
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jagreehal/errpath-python@v0
+        with:
+          fail-on: high # never, moderate or high
+```
+
+It keeps one comment up to date per PR, annotates new findings inline, and writes the report to the job summary. Run it locally with `errpath review --base main`: it reviews your working tree, uncommitted changes included. A function that already existed and has only now gained an error path is marked "now has error paths", not "added".
+
+---
+
+## Optional: errors as values
+
+Everything above works on exceptions. The rest of this page is for when you want more: the failure in the signature, where your type checker can see it.
 
 ## The problem
 
@@ -161,7 +317,7 @@ def place_order(cart: Cart, card: Card) -> Receipt:
 errpath diagram examples/checkout.py place_order
 ```
 
-prints this diagram, which GitHub draws for you in any README, issue or PR:
+prints:
 
 ```mermaid
 flowchart LR
@@ -203,64 +359,20 @@ For an interactive version, `errpath machine examples/checkout.py place_order` p
 
 ---
 
-## Catch risky changes in pull requests
+## Ignored errors in pull requests
 
-Say a PR changes one line:
+A `Result` adds something a review can check that an exception can't: an error nobody looked at.
 
 ```diff
 -    send_confirmation(receipt).unwrap()
 +    _ = send_confirmation(receipt)
 ```
 
-The tests still pass. But a failed confirmation email now disappears without a trace. `errpath review` compares the error paths before and after, and posts:
+The tests still pass, but a failed confirmation email now disappears without a trace. `errpath review` rates it `high`:
 
-> ## Error path review: high risk
->
-> 1 function(s) changed, 1 new finding(s), risk=high
->
 > ### New findings
 >
 > - `no-swallow` `_ =` drops the error from `send_confirmation` at `shop/checkout.py:72`
->
-> ### `shop.checkout.place_order`
->
-> - added swallow `send_confirmation`
-> - removed step `send_confirmation`
->
-> ▶ Diagram
-
-What it flags:
-
-| Finding | Example | Why it matters |
-| --- | --- | --- |
-| New crash point (`no-panic`) | `.unwrap()` outside `@safe` | raises instead of returning `Err` |
-| Ignored error (`no-swallow`) | `_ = charge(card)`, or `charge(card)` on its own line | the failure vanishes |
-| Unhandled error (`unhandled-error`) | a new error type has no `case` in a `match` on the result | it falls to a catch-all `case` (often a 500) or to nothing |
-| Changed error path | a step added, removed or moved out of a `try` | callers can now see different errors |
-
-Risk is `low`, `moderate` or `high`.
-
-### GitHub Action
-
-```yaml
-name: errpath
-on: pull_request
-
-permissions:
-  contents: read
-  pull-requests: write # to post the review comment
-
-jobs:
-  review:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: jagreehal/errpath-python@v0
-        with:
-          fail-on: high # never, moderate or high
-```
-
-It keeps one comment up to date per PR, annotates new findings inline, and writes the report to the job summary. Run it locally with `errpath review --base main`.
 
 ---
 
@@ -495,8 +607,16 @@ Every error in `register`'s signature has a box, and `handle` has a `case` for e
 
 ## What the analyzer follows
 
-errpath reads your code without running it. It draws:
+errpath reads your code without running it. It follows every function with an error path: one that has a `raise`, returns a `Result`, uses `@safe`, or calls a function that does.
 
+What a function can raise is every `raise` in it, plus what the functions it calls let through, minus what an `except` around them catches (by class, subclasses included). A bare `raise` re-raises what its `except` named. A raise of something errpath can't name counts as `Exception`.
+
+It finds a callee the way you'd read the code: a function defined in the same module, a name or module you imported from the code it's analysing, or a method the class itself defines, called on `self` / `cls`. A coroutine or generator raises where it's awaited or consumed (`await f()`, `for x in f()`, `yield from f()`, `list(f())`), not where it's created, and a generator expression's body runs only where it's consumed. A name means what the nearest scope says it means, so a parameter, local variable or local import hides a module-level function of the same name. It doesn't guess at the rest: a coroutine or generator handed to anything else (`asyncio.gather(f())`, `map(g, f())`), a method on another object (`repo.save()`), an inherited method, the standard library, your dependencies, or exceptions the language raises itself (`KeyError` from `d[k]`). So the list is a floor, not a ceiling.
+ Test files (`tests/`, `test_*.py`, `*_test.py`, `conftest.py`), examples and virtualenvs are skipped when it walks a directory: in a test, a failed `.unwrap()` fails the test, as it should.
+
+It draws:
+
+- calls to functions that raise, wherever they are in a statement, in the order they run
 - calls to functions that return `Result`, whether annotated `-> Result[T, E]` or decorated with `@safe` / `@safe_with(...)`
 - `.unwrap()`, `return Ok(...)` / `return Err(...)` (including `x if cond else y`), and `raise`
 - `if` / `elif` / `else`, `match`, `for` and `while` (with `break` / `continue`), `with`, and `await`
@@ -511,6 +631,8 @@ errpath: note: shop.py:14: Result used inside an expression; its error path isn'
 `errpath diagram` and `errpath machine` print these notes, `errpath review` lists them (marking new ones), and `errpath ir` includes them. An `.unwrap()` in such a spot outside `@safe` is still flagged as a crash point, unless it's inside a lambda: errpath can't tell if or when a lambda runs, so that gets a note only.
 
 It doesn't see calls made through a variable or callback (`step = check; step(x)`), or a module function called as a method on a local object (`client.charge()`).
+
+A 200,000-line codebase takes about 20 seconds.
 
 ---
 
@@ -546,9 +668,10 @@ It doesn't see calls made through a variable or callback (`step = check; step(x)
 
 | Command | Prints |
 | --- | --- |
+| `errpath raises [path]` | each function and the exceptions it can raise |
 | `errpath diagram <path> <function>` | Mermaid diagram |
 | `errpath machine <path> <function>` | XState state machine (JSON) |
-| `errpath review --base <ref>` | PR review (Markdown, or JSON with `--format json`) |
+| `errpath review --base <ref>` | PR review of your working tree, uncommitted changes included (`--head <ref>` to review a commit instead; Markdown, or JSON with `--format json`) |
 | `errpath ir [path]` | everything errpath found, as JSON |
 
 ---
@@ -556,7 +679,7 @@ It doesn't see calls made through a variable or callback (`step = check; step(x)
 ## Common pitfalls
 
 - **`r.is_ok()` doesn't tell your editor the types.** Python's type checkers can't narrow through a method. Use `ok(r)` or `match`.
-- **`.unwrap()` outside `@safe` raises.** That's fine in a script, but `errpath review` flags it as a new crash point.
+- **`.unwrap()` outside `@safe` raises.** `errpath review` flags it as a new crash point. Where raising is what you want, mark it with [`# errpath: allow <reason>`](#crash-points-you-mean).
 - **`@safe` also catches your bugs.** A `KeyError` from a typo becomes an `Err` like any expected failure. Name the errors you expect with `@safe_with(...)`, and keep `@safe` for a deliberate catch-all.
 - **`.unwrap()` is for exception errors.** Python can't raise a `str` or a model, so type checkers reject `.unwrap()` on `Result[int, str]`. (Unchecked code gets a `RuntimeError` saying what to do.) Use `match`, `.unwrap_or(default)`, or `.map_err(SomeError).unwrap()`.
 - **Don't drop a result.** `_ = charge(card)` and a bare `charge(card)` both throw the error away.
@@ -567,17 +690,16 @@ It doesn't see calls made through a variable or callback (`step = check; step(x)
 
 ## When to use errpath
 
-**Use it when:**
+**Use the analysis when** you want to see, and review, how errors flow through your code. It needs nothing from your code.
 
-- you want the ways a function can fail to be part of its signature
-- you want to see, and review, how errors flow through your code
+**Use the `Result` type when** you want the ways a function can fail to be part of its signature.
 
-**Skip it when:**
+**Skip the `Result` type when:**
 
-- exceptions are fine for you, as in most small scripts
-- you want a full functional-programming toolkit (`Maybe`, `IO`, pipelines): look at [returns](https://github.com/dry-python/returns)
+- exceptions are fine for you: keep them, and keep the analysis
+- you want a full functional-programming toolkit (`Maybe`, `IO`, pipelines)
 
-errpath's `Result` is deliberately small, and inspired by [safe-result](https://github.com/overflowy/safe-result). What it adds is the analysis: diagrams and PR reviews of your error paths.
+errpath keeps its `Result` small: five methods, three helpers, four decorators.
 
 ---
 

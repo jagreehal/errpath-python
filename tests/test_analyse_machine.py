@@ -1071,8 +1071,11 @@ def parent(email: str) -> Result[str, Taken]:
 """
     )
     report = analyse_source(src, file="gaps.py")
-    # Neither unwrap is pinned on `parent`; the @safe helper is analysed on its own.
-    assert report.findings == []
+    # Neither unwrap is pinned on `parent`: the @safe helper is analysed on its own, and the
+    # plain method's unwrap is its own crash point.
+    assert [(f.rule, f.function) for f in report.findings] == [
+        ("no-panic", "parent.<locals>.Inner.method")
+    ]
     assert report.unanalysed == []
     assert "helper" in {f.name for f in report.functions}
 
@@ -1694,3 +1697,510 @@ def test_unhandled_error_closure_sees_walrus_in_sibling_def_header() -> None:
         + "    def k(d=(r := get('a'))):\n        pass\n    return g\n"
     )
     assert _unhandled(ONLY_DENIED + body) == ["`Gone` from `get` matches no `case`"]
+
+
+# A function that unwraps a Result without returning one: a Lambda or CLI entry point that
+# must raise, because its caller only understands exceptions.
+UNWRAPS_AT_BOUNDARY = """
+from errpath import Err, Ok, Result
+
+class UnreadablePdf(ValueError):
+    pass
+
+def load_pdf(pdf: bytes) -> Result[list[str], UnreadablePdf]:
+    if not pdf:
+        return Err(UnreadablePdf("empty"))
+    return Ok(["page"])
+
+def handler(event: dict) -> dict:
+    pages = load_pdf(event["pdf"]).unwrap()
+    return {"pages": pages}
+"""
+
+
+def test_unwrap_in_a_function_that_returns_no_result_is_a_crash_point() -> None:
+    report = analyse_source(UNWRAPS_AT_BOUNDARY)
+
+    assert [(f.rule, f.function) for f in report.findings] == [("no-panic", "handler")]
+    handler = next(f for f in report.functions if f.name == "handler")
+    assert any(isinstance(n, Panic) and n.error == "UnreadablePdf" for n in handler.nodes)
+    assert "UnreadablePdf" in render_function(handler)
+
+
+def test_unwrap_of_something_not_known_to_be_a_result_is_left_alone() -> None:
+    report = analyse_source("def f(opt) -> int:\n    return opt.unwrap()\n")
+
+    assert report.functions == []
+    assert report.findings == []
+
+
+def test_review_flags_a_new_unwrap_in_a_function_that_returns_no_result(tmp_path: Path) -> None:
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    (base / "m.py").write_text(
+        UNWRAPS_AT_BOUNDARY.replace('pages = load_pdf(event["pdf"]).unwrap()', 'pages = ["page"]')
+    )
+    (head / "m.py").write_text(UNWRAPS_AT_BOUNDARY)
+
+    review = compare_paths(base, head)
+
+    assert [nf.finding.rule for nf in review.new_findings] == ["no-panic"]
+    assert review.risk.value == "high"
+
+
+def test_review_says_an_existing_function_now_has_error_paths(tmp_path: Path) -> None:
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    (base / "m.py").write_text(
+        "def load_pdf(pdf: bytes) -> list[str]:\n"
+        "    return ['page']\n"
+        "def handler(event: dict) -> dict:\n"
+        "    return {'pages': load_pdf(event['pdf'])}\n"
+    )
+    (head / "m.py").write_text(UNWRAPS_AT_BOUNDARY)
+
+    review = compare_paths(base, head)
+
+    statuses = {c.id: c.status.value for c in review.functions}
+    assert statuses == {"m.load_pdf": "adopted", "m.handler": "adopted"}
+    assert review.new_functions == 0
+    assert "`m.load_pdf` (now has error paths)" in review.markdown
+
+
+def test_review_compares_the_working_tree_by_default(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "m.py").write_text(UNWRAP_SRC)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "base")
+    (tmp_path / "m.py").write_text(
+        UNWRAP_SRC.replace("    y = b()", "    _ = b()")
+    )  # not committed
+    (tmp_path / "ignored.py").write_text(UNWRAP_SRC.replace("    y = b()", "    _ = b()"))
+    (tmp_path / ".gitignore").write_text("ignored.py\n")
+
+    review = run(repo=tmp_path, base="HEAD")
+
+    assert [nf.finding.file for nf in review.new_findings] == ["m.py"]
+
+
+def test_diagram_says_why_a_function_was_not_analysed(tmp_path: Path, capsys) -> None:
+    from errpath.cli import main
+
+    (tmp_path / "m.py").write_text("def plain() -> int:\n    return 1\n")
+
+    with pytest.raises(SystemExit) as exit_:
+        main(["diagram", str(tmp_path / "m.py"), "plain"])
+
+    assert exit_.value.code == 1
+    err = capsys.readouterr().err
+    assert "`plain` isn't analysed" in err
+    assert "sees no error path in it" in err
+
+
+def test_review_of_the_working_tree_from_a_subdirectory_matches_functions_up(
+    tmp_path: Path,
+) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "m.py").write_text(UNWRAP_SRC)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "base")
+    (tmp_path / "pkg" / "m.py").write_text(UNWRAP_SRC.replace("    y = b()", "    _ = b()"))
+
+    review = run(repo=tmp_path / "pkg", base="HEAD")
+
+    assert {c.status.value for c in review.functions} == {"changed"}
+    assert [nf.finding.file for nf in review.new_findings] == ["m.py"]
+
+
+def test_pytest_files_beside_the_code_are_support_files(tmp_path: Path) -> None:
+    """Tests unwrap freely: a failed unwrap fails the test, which is the point."""
+    (tmp_path / "reader.py").write_text(
+        "from errpath import Ok, Result\ndef load() -> Result[int, ValueError]:\n    return Ok(1)\n"
+    )
+    for name in ["test_reader.py", "reader_test.py", "conftest.py"]:
+        (tmp_path / name).write_text(
+            "from reader import load\ndef test_load():\n    load().unwrap()\n"
+        )
+
+    report = analyse_path(tmp_path)
+
+    assert report.support_files_skipped == 3
+    assert report.findings == []
+
+
+# Plain exceptions: no Result needed.
+
+PLAIN_SRC = """
+class OutOfStock(Exception): ...
+class CardDeclined(Exception): ...
+
+def reserve(sku):
+    if not sku:
+        raise OutOfStock(sku)
+
+def charge(card):
+    if not card:
+        raise CardDeclined(card)
+
+def place_order(sku, card):
+    reserve(sku)
+    return charge(card)
+
+def handler(event):
+    try:
+        return place_order(event["sku"], event["card"])
+    except OutOfStock:
+        return None
+
+def quiet(x):
+    return x
+"""
+
+
+def _raises(source: str) -> dict[str, list[str]]:
+    """What each function raises; a function that raises nothing is left out."""
+    functions = analyse_source(source, module="m").functions
+    return {fn.name: fn.raises for fn in functions if fn.raises}
+
+
+def test_plain_functions_raise_what_their_callees_let_escape() -> None:
+    report = analyse_source(PLAIN_SRC, module="m")
+
+    assert {fn.name: fn.raises for fn in report.functions} == {
+        "reserve": ["OutOfStock"],
+        "charge": ["CardDeclined"],
+        "place_order": ["OutOfStock", "CardDeclined"],
+        "handler": ["CardDeclined"],  # OutOfStock is caught, two calls down
+    }
+    assert report.other_functions == ["m.quiet"]
+    assert report.findings == []  # raising is ordinary Python, not a finding
+    diagram = render_function(next(f for f in report.functions if f.name == "handler"))
+    assert '[/"CardDeclined"/]' in diagram
+    assert "err OutOfStock" in diagram
+
+
+def test_raising_calls_inside_expressions_are_steps_in_evaluation_order() -> None:
+    report = analyse_source(
+        PLAIN_SRC + "def f(a, b):\n    if charge(reserve(a)):\n        return 1\n", module="m"
+    )
+    fn = next(f for f in report.functions if f.name == "f")
+    assert [n.name for n in fn.nodes if isinstance(n, Step)] == ["reserve", "charge"]
+
+
+def test_reraise_keeps_the_handler_type_and_safe_catches_what_it_names() -> None:
+    assert _raises("""
+from errpath import safe, safe_with
+
+def load(x):
+    raise KeyError(x)
+
+def bare(x):
+    try:
+        load(x)
+    except LookupError:
+        raise
+
+def named(x):
+    try:
+        load(x)
+    except LookupError as e:
+        raise e
+
+def wrapped(x):
+    try:
+        load(x)
+    except KeyError as e:
+        raise ValueError(x) from e
+
+@safe
+def all_caught(x):
+    return load(x)
+
+@safe_with(ValueError)
+def not_named(x):
+    return load(x)
+""") == {
+        "load": ["KeyError"],
+        "bare": ["LookupError"],
+        "named": ["LookupError"],
+        "wrapped": ["ValueError"],
+        "not_named": ["KeyError"],
+    }
+
+
+def test_methods_raise_through_self_only() -> None:
+    assert _raises("""
+class Repo:
+    def get(self, key):
+        raise KeyError(key)
+
+    def load(self, key):
+        return self.get(key)
+
+def lookup(d, key):
+    return d.get(key)
+""") == {"get": ["KeyError"], "load": ["KeyError"]}
+
+
+def test_review_says_what_a_function_can_now_raise(tmp_path: Path) -> None:
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    (base / "m.py").write_text(PLAIN_SRC)
+    (head / "m.py").write_text(PLAIN_SRC.replace("    except OutOfStock:", "    except KeyError:"))
+
+    review = compare_paths(base, head)
+
+    (change,) = review.functions
+    assert (change.id, change.now_raises) == ("m.handler", ["OutOfStock"])
+    assert "- can now raise `OutOfStock`" in review.markdown
+    assert review.risk.value == "moderate"
+
+    (head / "m.py").write_text(
+        PLAIN_SRC.replace("raise CardDeclined(card)", "raise KeyError(card)")
+    )
+    markdown = compare_paths(base, head).markdown
+    assert "- step `charge` now fails with `KeyError` (was `CardDeclined`)" in markdown
+    assert "removed step `charge`" not in markdown
+
+
+def test_cli_raises_lists_each_function(tmp_path: Path, capsys) -> None:
+    from errpath.cli import main
+
+    (tmp_path / "m.py").write_text(PLAIN_SRC)
+    with pytest.raises(SystemExit):
+        main(["raises", str(tmp_path / "m.py")])
+
+    assert "m.handler: CardDeclined\n" in capsys.readouterr().out
+
+
+# `# errpath: allow`: a deliberate crash point.
+
+ALLOWED = UNWRAPS_AT_BOUNDARY.replace(
+    ".unwrap()", ".unwrap()  # errpath: allow Step Functions catches it"
+)
+
+
+def test_allow_comment_marks_the_finding_and_the_node() -> None:
+    report = analyse_source(ALLOWED, module="m")
+
+    assert [(f.rule, f.allowed) for f in report.findings] == [
+        ("no-panic", "Step Functions catches it")
+    ]
+    own_line = "def b():\n    raise KeyError\ndef f():\n    # errpath: allow\n    x = b(\n    )\n"
+    wrapped = "from errpath import Result\ndef b() -> Result[int, KeyError]: ...\n"
+    report = analyse_source(
+        wrapped + "def f():\n    return b(\n    ).unwrap()  # errpath: allow\n"
+        "def g():\n    # errpath: allow: why\n    _ = b()\n"
+    )
+    assert [(f.rule, f.allowed) for f in report.findings] == [
+        ("no-panic", "allowed"),
+        ("no-swallow", "why"),
+    ]
+    assert analyse_source(own_line).findings == []
+
+
+def test_review_shows_an_allowed_finding_without_raising_the_risk(tmp_path: Path) -> None:
+    plain, bare, allowed = tmp_path / "plain", tmp_path / "bare", tmp_path / "allowed"
+    for d, text in [
+        (plain, UNWRAPS_AT_BOUNDARY.replace('load_pdf(event["pdf"]).unwrap()', '["page"]')),
+        (bare, UNWRAPS_AT_BOUNDARY),
+        (allowed, ALLOWED),
+    ]:
+        d.mkdir()
+        (d / "m.py").write_text(text)
+
+    added = compare_paths(plain, allowed)
+    assert added.new_findings == []
+    assert [f.allowed for f in added.new_allows] == ["Step Functions catches it"]
+    assert added.risk.value == "moderate"  # the path changed; nothing is flagged
+    assert "### Allowed" in added.markdown
+
+    assert compare_paths(bare, allowed).risk.value == "low"  # only the comment was added
+    removed = compare_paths(allowed, bare)  # dropping the comment makes it a finding again
+    assert [nf.finding.rule for nf in removed.new_findings] == ["no-panic"]
+    assert removed.risk.value == "high"
+
+
+def test_working_tree_review_skips_symlinks_like_git_archive_does(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    (tmp_path / "real.py").write_text(UNWRAP_SRC)
+    (tmp_path / "alias.py").symlink_to("real.py")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "base")
+
+    review = run(repo=tmp_path, base="HEAD")
+
+    assert not review.changed
+
+
+def test_calls_resolve_to_the_module_they_were_imported_from(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "jobs.py").write_text("def run(x):\n    raise TimeoutError(x)\n")
+    (tmp_path / "pkg" / "other.py").write_text("def run(x):\n    raise KeyError(x)\n")
+    (tmp_path / "app.py").write_text(
+        "import subprocess\n"
+        "from pkg import jobs\n"
+        "from pkg.jobs import run as go\n"
+        "import pkg.other\n"
+        "def a(x):\n    return go(x)\n"
+        "def b(x):\n    return jobs.run(x)\n"
+        "def c(x):\n    return pkg.other.run(x)\n"
+        "def d(x):\n    return subprocess.run(x)\n"  # not ours: nothing known
+    )
+
+    report = analyse_path(tmp_path)
+
+    assert {f.id: f.raises for f in report.functions if f.file == "app.py"} == {
+        "app.a": ["TimeoutError"],
+        "app.b": ["TimeoutError"],
+        "app.c": ["KeyError"],
+    }
+
+
+def test_review_sees_an_exception_escape_when_only_the_decorator_changes(tmp_path: Path) -> None:
+    src = (
+        "from errpath import safe_with\n"
+        "def load(x):\n    raise KeyError(x)\n"
+        "@safe_with(KeyError)\ndef f(x):\n    return load(x)\n"
+    )
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    (base / "m.py").write_text(src)
+    (head / "m.py").write_text(src.replace("@safe_with(KeyError)", "@safe_with(ValueError)"))
+
+    review = compare_paths(base, head)
+
+    assert [(c.id, c.now_raises) for c in review.functions] == [("m.f", ["KeyError"])]
+    assert "- can now raise `KeyError`" in review.markdown
+
+
+def test_a_result_callee_passes_on_what_it_raises() -> None:
+    assert _raises("""
+from errpath import Ok, Result
+
+def f(x) -> Result[int, ValueError]:
+    if not x:
+        raise RuntimeError(x)
+    return Ok(x)
+
+def caller(x) -> Result[int, ValueError]:
+    return f(x)
+""") == {"f": ["RuntimeError"], "caller": ["RuntimeError"]}
+
+
+def test_self_calls_resolve_to_the_class_that_owns_the_method() -> None:
+    report = analyse_source("""
+class A:
+    def get(self):
+        raise ValueError
+
+    def run(self):
+        return self.get()
+
+class B:
+    def get(self):
+        return 1
+
+    def run(self):
+        return self.get()
+""")
+    assert {fn.id: fn.raises for fn in report.functions} == {
+        "A.get": ["ValueError"],
+        "A.run": ["ValueError"],
+    }
+
+
+def test_relative_imports_stay_inside_their_package(tmp_path: Path) -> None:
+    for pkg, error in [("a", "KeyError"), ("b", "ValueError")]:
+        (tmp_path / pkg).mkdir()
+        (tmp_path / pkg / "__init__.py").write_text("")
+        (tmp_path / pkg / "worker.py").write_text(f"def run(x):\n    raise {error}(x)\n")
+    (tmp_path / "a" / "app.py").write_text(
+        "from .worker import run\nfrom . import worker\nfrom ..b import worker as other\n"
+        "import worker as ambiguous\n"
+        "def f(x):\n    return run(x)\n"
+        "def g(x):\n    return worker.run(x)\n"
+        "def h(x):\n    return other.run(x)\n"
+        "def i(x):\n    return ambiguous.run(x)\n"  # a.worker or b.worker: not guessed
+    )
+
+    report = analyse_path(tmp_path)
+
+    assert {f.id: f.raises for f in report.functions if f.file == "a/app.py"} == {
+        "a.app.f": ["KeyError"],
+        "a.app.g": ["KeyError"],
+        "a.app.h": ["ValueError"],
+    }
+
+
+def test_a_nested_function_is_only_called_from_where_it_is_defined() -> None:
+    assert _raises("""
+def load(x):
+    return x
+
+def outer(x):
+    def load(y):
+        raise KeyError(y)
+    return load(x)
+
+def other(x):
+    return load(x)
+
+class C:
+    def m(self):
+        def helper():
+            return self.get()
+        return helper()
+
+    def get(self):
+        raise ValueError
+""") == {
+        "load": ["KeyError"],
+        "outer": ["KeyError"],
+        "helper": ["ValueError"],
+        "m": ["ValueError"],
+        "get": ["ValueError"],
+    }
+
+
+def test_coroutines_and_generators_raise_only_when_awaited_or_iterated() -> None:
+    assert _raises("""
+async def fetch(x):
+    raise TimeoutError(x)
+
+def numbers(x):
+    raise KeyError(x)
+    yield x
+
+def make(x):
+    return fetch(x), numbers(x)
+
+async def awaited(x):
+    return await fetch(x)
+
+def looped(x):
+    for n in numbers(x):
+        pass
+
+def comprehended(x):
+    return [n for n in numbers(x)]
+
+def delegated(x):
+    yield from numbers(x)
+
+def consumer(x):
+    return list(delegated(x))
+""") == {
+        "fetch": ["TimeoutError"],
+        "numbers": ["KeyError"],
+        "awaited": ["TimeoutError"],
+        "looped": ["KeyError"],
+        "comprehended": ["KeyError"],
+        "delegated": ["KeyError"],
+        "consumer": ["KeyError"],
+    }

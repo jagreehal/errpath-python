@@ -49,6 +49,24 @@ class Status(StrEnum):
     CHANGED = "changed"
     ADDED = "added"
     REMOVED = "removed"
+    ADOPTED = "adopted"  # existed before, now has error paths
+    DROPPED = "dropped"  # still exists, no longer has error paths
+
+
+_STATUS_LABEL = {
+    Status.ADDED: "added",
+    Status.REMOVED: "removed",
+    Status.ADOPTED: "now has error paths",
+    Status.DROPPED: "no longer has error paths",
+}
+
+
+def _status(fid: str, b: Function | None, h: Function | None, base: Report, head: Report) -> Status:
+    if b and h:
+        return Status.CHANGED
+    if h:
+        return Status.ADOPTED if fid in base.other_functions else Status.ADDED
+    return Status.DROPPED if fid in head.other_functions else Status.REMOVED
 
 
 class ItemKind(StrEnum):
@@ -81,6 +99,9 @@ class FnChange:
     added: list[Item] = field(default_factory=list)
     removed: list[Item] = field(default_factory=list)
     diagram: str | None = None
+    # exception types that newly leave (or no longer leave) a function that existed before
+    now_raises: list[str] = field(default_factory=list)
+    no_longer_raises: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -253,7 +274,8 @@ def _fn_map(report: Report) -> dict[str, Function]:
 
 def _finding_key(f: Finding) -> str:
     # No line number: code moving up or down must not make an old finding look new.
-    return f"{f.rule}:{f.file}:{f.function}:{f.message}"
+    # Allowed or not is part of it: dropping an allow comment makes the finding new again.
+    return f"{f.rule}:{f.file}:{f.function}:{f.message}:{f.allowed is not None}"
 
 
 def compare(
@@ -270,22 +292,30 @@ def compare(
     base_ids = set(base_fns)
     head_ids = set(head_fns)
 
-    review.new_functions = len(head_ids - base_ids)
-    review.removed_functions = len(base_ids - head_ids)
+    base_other, head_other = set(base.other_functions), set(head.other_functions)
+    review.new_functions = len(head_ids - base_ids - base_other)
+    review.removed_functions = len(base_ids - head_ids - head_other)
 
     for fid in sorted(base_ids | head_ids):
         b, h = base_fns.get(fid), head_fns.get(fid)
         b_items = flatten(b.nodes) if b else []
         h_items = flatten(h.nodes) if h else []
         added, removed = _diff(b_items, h_items)
-        if not added and not removed:
+        before, after = (b.raises if b else []), (h.raises if h else [])
+        # raises can change with the same nodes: @safe_with(A) -> @safe_with(B) lets A escape
+        if not added and not removed and set(before) == set(after):
             continue
         shown = h or b
         assert shown is not None
+        status = _status(fid, b, h, base, head)
         review.functions.append(
             FnChange(
                 id=fid,
-                status=Status.CHANGED if b and h else Status.ADDED if h else Status.REMOVED,
+                status=status,
+                now_raises=[e for e in after if e not in before] if status != Status.ADDED else [],
+                no_longer_raises=[e for e in before if e not in after]
+                if status != Status.REMOVED
+                else [],
                 file=shown.file,
                 line=shown.line,
                 added=added,
@@ -300,6 +330,9 @@ def compare(
         key = _finding_key(finding)
         if base_fkeys[key] > 0:
             base_fkeys[key] -= 1
+            continue
+        if finding.allowed is not None:  # deliberate: shown, but never raises the risk
+            review.new_allows.append(finding)
             continue
         severity = "error" if finding.rule == "no-panic" else "warning"
         review.new_findings.append(NewFinding(severity=severity, finding=finding))
@@ -319,7 +352,9 @@ def compare(
         for u in head.unanalysed
         if u.function in changed_ids or any(u is new for new in review.new_unanalysed)
     ]
-    review.changed = bool(review.functions or review.new_findings or review.new_unanalysed)
+    review.changed = bool(
+        review.functions or review.new_findings or review.new_unanalysed or review.new_allows
+    )
     review.risk = _risk(review)
     review.summary = _summary(review)
     review.markdown = _markdown(review, diagrams=diagrams) if review.changed else ""
@@ -347,6 +382,8 @@ def _summary(review: Review) -> str:
         f"{len(review.functions)} function(s) changed",
         f"{len(review.new_findings)} new finding(s)",
     ]
+    if review.new_allows:
+        parts.append(f"{len(review.new_allows)} allowed")
     if review.new_unanalysed:
         parts.append(f"{len(review.new_unanalysed)} new spot(s) errpath can't follow")
     parts.append(f"risk={review.risk.value}")
@@ -369,15 +406,37 @@ def _markdown(review: Review, *, diagrams: Literal["open", "collapsed"]) -> str:
             f = nf.finding
             lines.append(f"- `{f.rule}` {f.message} at `{f.file}:{f.line}`")
         lines.append("")
+    if review.new_allows:
+        lines.append("### Allowed")
+        lines.append("")
+        for f in review.new_allows:
+            lines.append(f"- `{f.rule}` {f.message} at `{f.file}:{f.line}`: {f.allowed}")
+        lines.append("")
 
     for i, change in enumerate(review.functions[:MAX_FUNCTIONS]):
-        status = "" if change.status == Status.CHANGED else f" ({change.status.value})"
+        status = "" if change.status == Status.CHANGED else f" ({_STATUS_LABEL[change.status]})"
         lines.append(f"### `{change.id}`{status}")
         lines.append("")
+        for error in change.now_raises:
+            lines.append(f"- can now raise `{error}`")
+        for error in change.no_longer_raises:
+            lines.append(f"- no longer raises `{error}`")
+        # the same step with different errors is one change, not an add and a remove
+        old_steps = {(i.kind, i.label, i.context): i for i in change.removed if i.error}
+        merged: set[int] = set()
         for item in change.added:
-            lines.append(f"- added {item.kind.value} `{item.label}`")
+            old = old_steps.get((item.kind, item.label, item.context))
+            if old and item.error and old.error != item.error and id(old) not in merged:
+                merged.add(id(old))
+                lines.append(
+                    f"- {item.kind.value} `{item.label}` now fails with `{item.error}`"
+                    f" (was `{old.error}`)"
+                )
+            else:
+                lines.append(f"- added {item.kind.value} `{item.label}`")
         for item in change.removed:
-            lines.append(f"- removed {item.kind.value} `{item.label}`")
+            if id(item) not in merged:
+                lines.append(f"- removed {item.kind.value} `{item.label}`")
         if change.diagram and i < MAX_DIAGRAMS:
             open_attr = " open" if diagrams == "open" else ""
             lines.append("")
@@ -434,6 +493,8 @@ def review_to_dict(review: Review) -> dict[str, Any]:
                 "line": c.line,
                 "added": [item_dict(i) for i in c.added],
                 "removed": [item_dict(i) for i in c.removed],
+                "now_raises": c.now_raises,
+                "no_longer_raises": c.no_longer_raises,
             }
             for c in review.functions
         ],
@@ -452,17 +513,45 @@ def review_to_dict(review: Review) -> dict[str, Any]:
     }
 
 
+def _wanted(name: str, paths: list[str]) -> bool:
+    """A .py file under one of ``paths`` (repo-relative), or any .py file if none are given."""
+    if not name.endswith(".py"):
+        return False
+    prefixes = [p.rstrip("/") for p in paths]
+    return not prefixes or any(name == p or name.startswith(p + "/") for p in prefixes)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+def _worktree_export(repo: Path, paths: list[str], dest: Path) -> Path:
+    """Copy the working tree's .py files under ``dest``, laid out as ``git archive`` would:
+    tracked files as they are now, uncommitted changes included, and untracked files git
+    doesn't ignore. Like ``git archive``, paths are relative to ``repo``, even when it's a
+    subdirectory, so functions in both trees get the same ids."""
+    names = _git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    for name in sorted(set(names.split("\0"))):
+        source = repo / name
+        # not a file: deleted but not yet staged. A symlink: `git archive` exports none either.
+        if not _wanted(name, paths) or source.is_symlink() or not source.is_file():
+            continue
+        target = dest / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(source.read_bytes())
+    return dest
+
+
 def _git_export(repo: Path, ref: str, paths: list[str], dest: Path) -> Path:
     """Write ``ref``'s .py files (limited to ``paths`` if given) under ``dest``.
 
     One ``git archive`` stream instead of one ``git show`` per file.
     """
-    prefixes = [p.rstrip("/") for p in paths]
 
     def wanted(name: str) -> bool:
-        if not name.endswith(".py"):
-            return False
-        return not prefixes or any(name == p or name.startswith(p + "/") for p in prefixes)
+        return _wanted(name, paths)
 
     dest.mkdir(parents=True, exist_ok=True)
     root = dest.resolve()
@@ -500,14 +589,20 @@ def run(
     *,
     repo: Path,
     base: str,
-    head: str = "HEAD",
+    head: str | None = None,
     paths: list[str] | None = None,
     diagrams: Literal["open", "collapsed"] = "collapsed",
 ) -> Review:
+    """Compare ``base`` with ``head``, or with the working tree when ``head`` is None, so
+    uncommitted changes are reviewed before they are committed."""
     paths = paths or []
     with tempfile.TemporaryDirectory(prefix="errpath-") as tmp:
         base_dir = _git_export(repo, base, paths, Path(tmp) / "base")
-        head_dir = _git_export(repo, head, paths, Path(tmp) / "head")
+        head_dir = (
+            _worktree_export(repo, paths, Path(tmp) / "head")
+            if head is None
+            else _git_export(repo, head, paths, Path(tmp) / "head")
+        )
         # Both trees share the repo layout, so file paths in the reports are repo-relative.
         return compare(analyse_path(base_dir), analyse_path(head_dir), diagrams=diagrams)
 

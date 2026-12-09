@@ -204,6 +204,7 @@ class Function:
     returns: Returns
     nodes: list[Node] = field(default_factory=list)
     macro_try: int = 0
+    raises: list[str] = field(default_factory=list)  # exception types that leave the function
 
 
 @dataclass
@@ -255,6 +256,9 @@ class Report:
     parse_failures: list[ParseFailure] = field(default_factory=list)
     unanalysed: list[Unanalysed] = field(default_factory=list)
     support_files_skipped: int = 0
+    # Ids of functions seen but not analysed: no raise, no Result, no @safe, and no call to a
+    # function that has one. Lets a review tell "now has error paths" from "added".
+    other_functions: list[str] = field(default_factory=list)
 
 
 def _enum_to_value(obj: Any) -> Any:
