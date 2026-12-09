@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import ast
 import builtins
-from collections.abc import Iterable, Iterator
+import io
+import re
+import tokenize
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from errpath.ir import (
     CATCH_ANY,
@@ -315,6 +318,189 @@ def _callee_error(call: ast.Call, signatures: dict[str, str], modules: set[str])
         if isinstance(root, ast.Name) and root.id in modules:
             return signatures.get(func.attr)
     return None
+
+
+# callee key -> module -> "A | B". The key is the function's name: ``Class.name`` for a method,
+# ``outer/name`` when nested in ``outer``. An async function's is prefixed ``await `` and a
+# generator's ``iter ``: calling those runs nothing, so only awaiting or iterating one raises.
+_Raises = dict[str, dict[str, str]]
+# What a name is bound to in one scope: a function defined there (its key), an import
+# (module, name imported from it or None for a module, came from a relative import), or
+# None for anything errpath can't follow, such as a parameter or a local variable.
+_Binding = str | tuple[str, str | None, bool] | None
+_Scopes = dict[str, dict[str, _Binding]]  # scope (a function's key, "" for the module) -> names
+_Callee = Callable[
+    [ast.Call, str, str], str | None
+]  # (call, caller's key, "" | "await " | "iter ")
+_HOWS = ("", "await ", "iter ")
+
+
+def _scopes_of(tree: ast.AST, module: str, is_package: bool) -> tuple[dict[int, str], _Scopes]:
+    """Each function's callee key, by node id, and what every scope binds. A relative import
+    is resolved against ``module``, the importing one. Names bound in a class body are left
+    out: its methods can't see them."""
+    keys: dict[int, str] = {}
+    scopes: _Scopes = {"": {}}
+
+    def visit(node: ast.AST, scope: str, cls: str | None, comp: bool = False) -> None:
+        names = scopes[scope]
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                key = (f"{scope}/" if scope else "") + (
+                    f"{cls}.{child.name}" if cls else child.name
+                )
+                keys[id(child)] = key
+                if cls is None:
+                    names[child.name] = key
+                scopes[key] = dict.fromkeys(_params(child))
+                visit(child, key, None)
+                continue
+            if isinstance(child, ast.ClassDef):
+                visit(child, scope, f"{cls}.{child.name}" if cls else child.name)
+                continue
+            if isinstance(child, ast.Lambda):
+                # its body is its own scope, `:=` included; its defaults run here, now
+                visit(child.args, scope, cls, comp)
+                continue
+            if cls is None and isinstance(child, ast.Import):
+                for a in child.names:
+                    name = a.name if a.asname else a.name.split(".")[0]
+                    names[a.asname or name] = (name, None, False)
+            elif cls is None and isinstance(child, ast.ImportFrom):
+                source = child.module or ""
+                if child.level:
+                    package = module.split(".") if module else []
+                    package = package[: max(len(package) - (child.level - is_package), 0)]
+                    source = ".".join([*package, *filter(None, [child.module])])
+                for a in child.names:
+                    names[a.asname or a.name] = (source, a.name, bool(child.level))
+            elif scope and cls is None and isinstance(child, ast.NamedExpr):
+                names.setdefault(child.target.id, None)  # `:=` binds here, even in a comprehension
+            elif (
+                scope
+                and cls is None  # a class body's names stay in the class
+                and not comp  # a comprehension's own targets stay inside it
+                and isinstance(child, ast.Name)
+                and isinstance(child.ctx, ast.Store)
+            ):
+                names.setdefault(child.id, None)  # a local variable; a def or import wins
+            inner = isinstance(child, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp)
+            visit(child, scope, cls, comp or inner)
+
+    visit(tree, "", None)
+    return keys, scopes
+
+
+def _tree_module(name: str, relative: bool, tree_modules: frozenset[str]) -> str | None:
+    """The analysed module an import of ``name`` means, or None. An absolute import may name it
+    from a different root than the analysed tree, so one dotted path may end in the other;
+    if that fits more than one module, errpath doesn't guess."""
+    if name in tree_modules or relative:
+        return name if name in tree_modules else None
+    found = [
+        m for m in tree_modules if m and name and (m.endswith("." + name) or name.endswith("." + m))
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def _bound(scopes: _Scopes, key: str, name: str) -> tuple[bool, _Binding]:
+    """Whether the function ``key`` sees a binding of ``name`` here (its own scope, the
+    functions around it, then the module), and the nearest one."""
+    parts = key.split("/")
+    for i in range(len(parts), -1, -1):
+        names = scopes.get("/".join(parts[:i]), {})
+        if name in names:
+            return True, names[name]
+    return False, None
+
+
+def _callee_raises(
+    call: ast.Call,
+    raises: _Raises,
+    module: str,
+    scopes: _Scopes,
+    resolve: Callable[[str, bool], str | None],
+    key: str,
+    how: str,
+) -> str | None:
+    """Exception types the callee lets escape when called from the function ``key``, else None.
+
+    A name is whatever the nearest scope binds it to: the caller, the functions around it,
+    then the module. A function defined there is followed; so is one imported there, or an
+    attribute of a module imported there; a parameter or variable is not. Methods match
+    only through ``self`` / ``cls``, as the method the caller's own class defines: ``x.get()``
+    on some other object is far more often a dict than the class here whose ``get`` raises.
+    """
+
+    def get(name: str, target: str | None) -> str | None:
+        if target is None:
+            return None
+        # a plain function runs whether or not its result is then awaited or iterated
+        return raises.get(how + name, {}).get(target) or raises.get(name, {}).get(target)
+
+    def bound(name: str) -> _Binding:
+        return _bound(scopes, key, name)[1]
+
+    func = call.func
+    parts = key.split("/")
+    if isinstance(func, ast.Name):
+        binding = bound(func.id)
+        if isinstance(binding, str):
+            return get(binding, module)
+        if binding is not None and binding[1]:
+            return get(binding[1], resolve(binding[0], binding[2]))
+        return None
+    if not isinstance(func, ast.Attribute):
+        return None
+    if isinstance(func.value, ast.Name) and func.value.id in {"self", "cls"}:
+        for i in range(len(parts) - 1, -1, -1):
+            if "." in parts[i]:  # the method this code is in, or is nested in
+                owner = parts[i].rpartition(".")[0]
+                return get("/".join([*parts[:i], f"{owner}.{func.attr}"]), module)
+        return None
+    root = _attr_root(func.value)
+    binding = bound(root.id) if isinstance(root, ast.Name) else None
+    if isinstance(root, ast.Name) and isinstance(binding, tuple):
+        source, name, relative = binding
+        path = ".".join(filter(None, [source, name])) + ast.unparse(func.value)[len(root.id) :]
+        return get(func.attr, resolve(path, relative))
+    return None
+
+
+def _always_exits(nodes: list[Node]) -> bool:
+    """These nodes can't run to their end: they return, break, continue or raise on every path."""
+    for n in nodes:
+        if isinstance(n, Succeed | Fail | Jump) or (isinstance(n, Panic) and n.terminal):
+            return True
+        if (
+            isinstance(n, Branch)
+            and n.arms
+            and all(_always_exits(a.body) for a in n.arms)
+            # a `match` only covers every path when it has a catch-all case
+            and (not n.label.startswith("match ") or n.arms[-1].label == "_")
+        ):
+            return True
+    return False
+
+
+def _escapes(nodes: list[Node], bases: dict[str, list[str]], caught: list[str] | None) -> list[str]:
+    """Exception types that leave a function with these nodes. ``caught`` is what its
+    ``@safe`` decorator turns into an Err (None: no decorator). An unknown type counts
+    as ``Exception``."""
+    out: dict[str, None] = {}
+    for n in _iter_nodes(nodes):
+        if not isinstance(n, Panic) and not (isinstance(n, Step) and n.raises):
+            continue
+        left = escaping(n.error, n.caught_by)
+        if left is None:
+            continue
+        # a `finally` that returns, breaks, continues or raises replaces the exception
+        if _always_exits(n.cleanup):
+            continue
+        for m in error_members(left) if n.error else ["Exception"]:
+            if caught is None or not _handler_catches(caught, m, bases):
+                out[m] = None
+    return list(out)
 
 
 def _own_nodes(fn: _Scope) -> Iterator[ast.AST]:
@@ -893,7 +1079,12 @@ class _BodyWalker:
         modules: set[str],
         in_safe: bool,
         findings: list[Finding],
+        callee_raises: Callable[[ast.Call, str], str | None],  # (call, "" | "await " | "iter ")
+        is_bound: Callable[[str], bool],  # the code rebinds this name, so it isn't the builtin
     ) -> None:
+        self.callee_raises = callee_raises
+        self.is_bound = is_bound
+        self._handling: list[tuple[str | None, str | None]] = []  # (as-name, types) per except
         self.file = file
         self.function_id = function_id
         self.enclosing_error = enclosing_error
@@ -915,6 +1106,89 @@ class _BodyWalker:
         return nodes
 
     def walk_stmt(self, stmt: ast.stmt) -> list[Node]:
+        return [*self._raising_calls(stmt), *self._walk(stmt)]
+
+    def _raising_calls(self, stmt: ast.stmt) -> list[Node]:
+        """A step for each call, in ``stmt`` itself (not its body), to a function that raises.
+        A Result callee that also raises gets this step and then its Result step."""
+        exprs: list[ast.AST]
+        iterated: set[int] = set()
+        if isinstance(stmt, ast.For | ast.AsyncFor):
+            exprs = [stmt.iter]
+            iterated.add(id(stmt.iter))
+        elif isinstance(stmt, ast.With | ast.AsyncWith):
+            exprs = [item.context_expr for item in stmt.items]
+        else:
+            exprs = _header_exprs(stmt)
+        return self._raising_steps(exprs, iterated)
+
+    def _raising_steps(self, exprs: list[ast.AST], iterated: set[int]) -> list[Node]:
+        """A step for each call in ``exprs`` to a function that raises, in evaluation order."""
+        awaited: set[int] = set()
+        found: list[ast.Call] = []
+        for e in exprs:
+            if isinstance(e, ast.Call):
+                found.append(e)
+            found += [c for c, deferred in _calls(e) if not deferred]
+            for n in ast.walk(e):
+                if isinstance(n, ast.Await):
+                    awaited.add(id(n.value))
+                elif isinstance(n, ast.YieldFrom):
+                    iterated.add(id(n.value))
+                elif isinstance(n, ast.ListComp | ast.SetComp | ast.DictComp) or (
+                    # creating a generator expression iterates nothing; consuming it does
+                    # (ast.walk reaches a consumer before the expression it consumes)
+                    isinstance(n, ast.GeneratorExp) and id(n) in iterated
+                ):
+                    iterated.update(id(g.iter) for g in n.generators)
+                elif isinstance(n, ast.Call) and (
+                    n.func.id in _CONSUMERS and not self.is_bound(n.func.id)
+                    if isinstance(n.func, ast.Name)
+                    else _call_name(n.func) == "join"
+                ):
+                    iterated.update(map(id, n.args))  # list(gen()), "".join(gen()), ...
+        # A generator expression nobody iterates here runs only its first iterable.
+        lazy: set[int] = set()
+        for e in exprs:
+            for g in ast.walk(e):
+                if isinstance(g, ast.GeneratorExp) and id(g) not in iterated:
+                    lazy.update(id(n) for n in ast.walk(g))
+                    lazy.difference_update(id(n) for n in ast.walk(g.generators[0].iter))
+        # Inside a comprehension, its own targets hide outer functions of the same name.
+        for e in exprs:
+            for comp in ast.walk(e):
+                if not isinstance(
+                    comp, ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+                ):
+                    continue
+                hidden = {name for g in comp.generators for name in _bound_names(g.target)}
+                # the first iterable is evaluated outside, where the targets don't exist yet
+                outside = {id(n) for n in ast.walk(comp.generators[0].iter)}
+                for n in ast.walk(comp):
+                    if id(n) in outside:
+                        continue
+                    root = _attr_root(n.func) if isinstance(n, ast.Call) else None
+                    if isinstance(root, ast.Name) and root.id in hidden:
+                        lazy.add(id(n))
+        found = [c for c in found if id(c) not in lazy]
+        steps: list[Node] = []
+        # a call ends after its arguments do, so this is evaluation order
+        for call in sorted(found, key=lambda c: (c.end_lineno or 0, c.end_col_offset or 0)):
+            how = "await " if id(call) in awaited else "iter " if id(call) in iterated else ""
+            error = self.callee_raises(call, how)
+            if error is not None:
+                steps.append(
+                    Step(
+                        name=_call_name(call) or "call",
+                        error=error,
+                        source=ErrorSource.CALLEE,
+                        line=call.lineno,
+                        raises=True,
+                    )
+                )
+        return steps
+
+    def _walk(self, stmt: ast.stmt) -> list[Node]:
         if isinstance(stmt, ast.Return):
             return self._return(stmt)
         if isinstance(stmt, ast.Assign):
@@ -936,6 +1210,8 @@ class _BodyWalker:
             return [Jump(name=name, line=stmt.lineno)]
         if isinstance(stmt, (ast.With, ast.AsyncWith)):
             return self.walk_stmts(stmt.body)
+        if isinstance(stmt, ast.ClassDef):  # a local class: its body runs here, now
+            return self.walk_stmts(stmt.body)
         if isinstance(stmt, _TryNode):
             return self._try(stmt)
         if isinstance(stmt, ast.Raise):
@@ -951,6 +1227,11 @@ class _BodyWalker:
         elif exc is not None:
             name = _ann_name(exc)
             error = name if name and name[0].isupper() else None  # `raise e`: type unknown
+        # a bare `raise`, or `raise e` of `except X as e`, re-raises what the handler caught
+        if error is None and self._handling and (exc is None or isinstance(exc, ast.Name)):
+            as_name, types = self._handling[-1]
+            if exc is None or exc.id == as_name:
+                error = types
         return Panic(
             name=f"raise {error}" if error else "raise",
             terminal=True,
@@ -1164,16 +1445,22 @@ class _BodyWalker:
         else_body = stmt.orelse
         # elif chain
         if len(else_body) == 1 and isinstance(else_body[0], ast.If):
-            else_arm = Arm(label="no", body=[self._if(else_body[0])])
+            else_arm = Arm(label="no", body=self.walk_stmt(else_body[0]))  # with its test's calls
         else:
             else_arm = Arm(label="no", body=self.walk_stmts(else_body))
         return Branch(label=f"if {test}", arms=[then_arm, else_arm])
 
     def _match(self, stmt: ast.Match) -> Branch:
+        subject = _unawait(stmt.subject)
+        if isinstance(subject, ast.Call) and self._callee_error(subject) is not None:
+            self.seen.add(id(subject))  # `match f():` handles f's errors: each case is an arm
         arms: list[Arm] = []
         for case in stmt.cases:
             label = ast.unparse(case.pattern)
-            arms.append(Arm(label=label, body=self.walk_stmts(case.body)))
+            if case.guard is not None:  # part of the label: a guarded `_` isn't a catch-all
+                label += f" if {ast.unparse(case.guard)}"
+            guard = self._raising_steps([case.guard], set()) if case.guard else []
+            arms.append(Arm(label=label, body=[*guard, *self.walk_stmts(case.body)]))
         return Branch(label=f"match {ast.unparse(stmt.subject)}", arms=arms)
 
     def _for(self, stmt: ast.For | ast.AsyncFor) -> Loop:
@@ -1202,7 +1489,9 @@ class _BodyWalker:
         for handler in stmt.handlers:
             how = _handler_label(handler)
             recover = Recover(name="try", how=how, arms=[how], line=handler.lineno)
+            self._handling.append((handler.name, " | ".join(_handler_types(handler)[0]) or None))
             arms.append(Arm(label=how, body=[recover, *self.walk_stmts(handler.body)]))
+            self._handling.pop()
         finally_nodes = self.walk_stmts(stmt.finalbody)
         if finally_nodes:
             arms = [Arm(arm.label, _before_exits(arm.body, finally_nodes)) for arm in arms]
@@ -1365,7 +1654,12 @@ def _module_name(path: Path, root: Path) -> str:
 
 def _is_support_path(path: Path) -> bool:
     parts = set(path.parts)
-    return bool(parts & {"tests", "test", "benches", "examples", ".venv", "venv"})
+    if parts & {"tests", "test", "benches", "examples", ".venv", "venv"}:
+        return True
+    # pytest's own file conventions, wherever the tests live
+    return (
+        path.name == "conftest.py" or path.name.startswith("test_") or path.stem.endswith("_test")
+    )
 
 
 class _FunctionExtractor(ast.NodeVisitor):
@@ -1379,7 +1673,15 @@ class _FunctionExtractor(ast.NodeVisitor):
         modules: set[str],
         report: Report,
         err_names: set[str] | None = None,
+        callee_raises: _Callee = lambda _call, _key, _how: None,
+        keys: dict[int, str] | None = None,
+        is_bound: Callable[[str, str], bool] = lambda _key, _name: False,
     ) -> None:
+        self.is_bound = is_bound
+        self.keys = keys or {}
+        self.callee_raises = callee_raises
+        # for the next pass: what escapes each function, by its ``_Raises`` key
+        self.raised: dict[str, list[str]] = {}
         self.err_names = err_names or {"Err"}
         self._scopes: list[_Scope] = []  # the module, then enclosing functions, outermost first
         self.file = file
@@ -1414,6 +1716,14 @@ class _FunctionExtractor(ast.NodeVisitor):
         self._scopes.append(node)
         self.generic_visit(node)
         self._scopes.pop()
+
+    def _fid(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        """The function's id: its module and qualified name, as ``__qualname__`` spells it, so
+        two functions nested under different parents never share one."""
+        if id(node) not in self.keys:
+            return self._qid(node.name)
+        qualname = self.keys[id(node)].replace("/", ".<locals>.")
+        return f"{self.module}.{qualname}" if self.module else qualname
 
     def _qid(self, name: str) -> str:
         if self._class:
@@ -1463,17 +1773,24 @@ class _FunctionExtractor(ast.NodeVisitor):
                 )
 
     def _extract(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self._check_matches(node, self._qid(node.name))
+        self._check_matches(node, self._fid(node))
         returns = parse_returns(node.returns)
-        # Only analyse Result-returning or @safe functions
         in_safe = _has_safe_decorator(node)
-        if not isinstance(returns, ReturnsResult) and not in_safe:
+        fid = self._fid(node)
+        # Analyse every function with an error path: it raises, returns a Result, uses @safe,
+        # or calls a function that does. The rest have nothing to draw.
+        if (
+            not isinstance(returns, ReturnsResult)
+            and not in_safe
+            and not self._has_error_paths(node)
+        ):
+            self.report.other_functions.append(fid)
             return
 
         enclosing = returns.error if isinstance(returns, ReturnsResult) else None
-        if not isinstance(returns, ReturnsResult):
+        if in_safe and not isinstance(returns, ReturnsResult):
             returns = ReturnsResult(error=_safe_error(node) or "Exception")
-        fid = self._qid(node.name)
+        key = self._key(node)
         walker = _BodyWalker(
             file=self.file,
             function_id=fid,
@@ -1483,11 +1800,20 @@ class _FunctionExtractor(ast.NodeVisitor):
             modules=self.modules,
             in_safe=in_safe,
             findings=self.report.findings,
+            callee_raises=lambda call, how: self.callee_raises(call, key, how),
+            is_bound=lambda name: self.is_bound(key, name),
         )
         nodes: list[Node] = walker.walk_stmts(node.body)
         if not nodes:
             nodes = [Succeed()]
         self._report_unanalysed(node, walker, fid, in_safe)
+        escapes = _escapes(nodes, self.bases, error_members(_safe_error(node)) or None)
+        if escapes:
+            if any(isinstance(n, ast.Yield | ast.YieldFrom) for n in _own_nodes(node)):
+                how = "iter "
+            else:
+                how = "await " if isinstance(node, ast.AsyncFunctionDef) else ""
+            self.raised.setdefault(how + key, []).extend(escapes)
 
         self.report.functions.append(
             Function(
@@ -1497,7 +1823,31 @@ class _FunctionExtractor(ast.NodeVisitor):
                 line=node.lineno,
                 returns=returns,
                 nodes=nodes,
+                raises=escapes,
             )
+        )
+
+    def _key(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        return self.keys.get(id(node), node.name)
+
+    def _has_error_paths(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        def nodes(scope: _Scope | ast.ClassDef) -> Iterator[ast.AST]:
+            for n in _own_nodes(scope):
+                yield n
+                if isinstance(n, ast.ClassDef):  # a local class body runs with the function
+                    yield from nodes(n)
+
+        key = self._key(node)
+        return any(
+            isinstance(n, ast.Raise)
+            or (
+                isinstance(n, ast.Call)
+                and (
+                    _callee_error(n, self.signatures, self.modules) is not None
+                    or any(self.callee_raises(n, key, how) is not None for how in _HOWS)
+                )
+            )
+            for n in nodes(node)
         )
 
     def _report_unanalysed(
@@ -1568,6 +1918,155 @@ def _iter_nodes(nodes: list[Node]) -> list[Node]:
     return out
 
 
+_ALLOW = re.compile(r"#\s*errpath:\s*allow\b:?\s*(.*)")
+
+
+def _allows(source: str, tree: ast.AST) -> dict[int, str]:
+    """Line -> reason, for every line a ``# errpath: allow <reason>`` comment covers: its own
+    line and the rest of a simple statement it sits in, or the next line when it stands alone."""
+    spans = [
+        (s.lineno, s.end_lineno or s.lineno)
+        for s in ast.walk(tree)
+        if isinstance(s, ast.stmt) and not hasattr(s, "body")
+    ]
+    out: dict[int, str] = {}
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        m = _ALLOW.search(tok.string) if tok.type == tokenize.COMMENT else None
+        if m is None:
+            continue
+        reason = m.group(1).strip() or "allowed"
+        line = tok.start[0] + (not tok.line[: tok.start[1]].strip())
+        out[line] = reason
+        for first, last in spans:
+            if first <= line <= last:
+                out.update(dict.fromkeys(range(first, last + 1), reason))
+    return out
+
+
+_Pass = Callable[[_Raises], tuple[Report, dict[str, list[str]]]]
+
+
+def _prepare(
+    source: str,
+    *,
+    file: str,
+    module: str,
+    signatures: dict[str, str] | None,
+    bases: dict[str, list[str]] | None,
+    tree_modules: frozenset[str],
+) -> tuple[set[str], set[str], _Pass]:
+    """Parse one module once. Returns the callee names it looks up in itself and in other
+    modules (as ``_callee_raises`` would), and a pass over it: given what every function
+    raises, its report and what each of its own functions lets escape."""
+    try:
+        tree = ast.parse(source, filename=file)
+    except SyntaxError as e:
+        failed = Report(parse_failures=[ParseFailure(file=file, message=str(e))])
+        return set(), set(), lambda _: (failed, {})
+
+    sigs = _collect(tree).signatures if signatures is None else signatures
+    class_bases = _collect(tree).bases if bases is None else bases
+    modules = _imported_names(tree)
+    keys, scopes = _scopes_of(tree, module, Path(file).name == "__init__.py")
+    # every import in every scope: the same alias can mean different things in two functions
+    imported = [
+        (alias, b)
+        for names in scopes.values()
+        for alias, b in names.items()
+        if isinstance(b, tuple)
+    ]
+    aliases = {alias for alias, _ in imported}
+    err_names = _err_aliases(tree)
+    allows = _allows(source, tree)
+    resolved: dict[tuple[str, bool], str | None] = {}
+
+    def resolve(name: str, relative: bool) -> str | None:
+        if (name, relative) not in resolved:
+            resolved[name, relative] = _tree_module(name, relative, tree_modules)
+        return resolved[name, relative]
+
+    own: set[str] = set()
+    foreign = {name for _, (_, name, _) in imported if name}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            own.add(n.func.id)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            root = _attr_root(n.func.value)
+            if isinstance(root, ast.Name) and root.id in {"self", "cls"}:
+                own.add(f".{n.func.attr}")
+            elif isinstance(root, ast.Name) and root.id in aliases:
+                foreign.add(n.func.attr)
+
+    def run(raises: _Raises) -> tuple[Report, dict[str, list[str]]]:
+        report = Report(schema_version=SCHEMA_VERSION)
+        extractor = _FunctionExtractor(
+            file=file,
+            module=module,
+            signatures=sigs,
+            bases=class_bases,
+            modules=modules,
+            report=report,
+            err_names=err_names,
+            callee_raises=lambda call, key, how: _callee_raises(
+                call, raises, module, scopes, resolve, key, how
+            ),
+            keys=keys,
+            is_bound=lambda key, name: _bound(scopes, key, name)[0],
+        )
+        extractor.visit(tree)
+        for finding in report.findings:
+            finding.allowed = allows.get(finding.line)
+        for fn in report.functions:
+            for node in _iter_nodes(fn.nodes):
+                if isinstance(node, Panic | Swallow):
+                    node.allowed = allows.get(node.line)
+        return report, extractor.raised
+
+    return own, foreign, run
+
+
+def _called_as(key: str) -> str:
+    """A ``_Raises`` key as ``_prepare`` records a call to it: ``name``, or ``.name`` for a method."""
+    last = key.rpartition(" ")[2].rpartition("/")[2]
+    return "." + last.rpartition(".")[2] if "." in last else last
+
+
+def _settle(modules: list[dict[str, Any]]) -> list[Report]:
+    """Analyse until no function gains an exception: what a function raises depends on what
+    its callees raise, which a pass only learns from the pass before it. After the first
+    pass, only modules that call a function whose exceptions just changed are walked again."""
+    tree_modules = frozenset(m["module"] for m in modules)
+    prepared = [(m["module"], *_prepare(**m, tree_modules=tree_modules)) for m in modules]
+    results: list[tuple[Report, dict[str, list[str]]]] = []
+    raises: _Raises = {}
+    changed: set[str] = set()  # callee names whose exceptions changed in the last pass...
+    changed_in: set[tuple[str, str]] = set()  # ...and (module, name) for where they changed
+    # 50 passes follow a raise through 50 calls
+    for n in range(50):
+        results = [
+            run(raises)
+            if n == 0 or foreign & changed or any((module, c) in changed_in for c in own)
+            else results[i]
+            for i, (module, own, foreign, run) in enumerate(prepared)
+        ]
+        found: _Raises = {}
+        for (module, *_), (_, raised) in zip(prepared, results, strict=True):
+            for name, errors in raised.items():
+                # sorted: in a call cycle, discovery order would rotate forever
+                found.setdefault(name, {})[module] = " | ".join(sorted(set(errors)))
+        changed_in = {
+            (module, _called_as(name))
+            for name in found.keys() | raises.keys()
+            for module in found.get(name, {}).keys() | raises.get(name, {}).keys()
+            if found.get(name, {}).get(module) != raises.get(name, {}).get(module)
+        }
+        changed = {name for _, name in changed_in}
+        raises = found
+        if not changed:
+            break
+    return [report for report, _ in results]
+
+
 def analyse_source(
     source: str,
     *,
@@ -1577,23 +2076,17 @@ def analyse_source(
     bases: dict[str, list[str]] | None = None,
 ) -> Report:
     """Analyse one module. ``signatures`` and class ``bases`` default to those in ``source``."""
-    report = Report(schema_version=SCHEMA_VERSION)
-    try:
-        tree = ast.parse(source, filename=file)
-    except SyntaxError as e:
-        report.parse_failures.append(ParseFailure(file=file, message=str(e)))
-        return report
-
-    extractor = _FunctionExtractor(
-        file=file,
-        module=module,
-        signatures=_collect(tree).signatures if signatures is None else signatures,
-        bases=_collect(tree).bases if bases is None else bases,
-        modules=_imported_names(tree),
-        report=report,
-        err_names=_err_aliases(tree),
+    [report] = _settle(
+        [
+            {
+                "source": source,
+                "file": file,
+                "module": module,
+                "signatures": signatures,
+                "bases": bases,
+            }
+        ]
     )
-    extractor.visit(tree)
     _count_coverage(report)
     return report
 
@@ -1643,20 +2136,25 @@ def analyse_path(root: Path) -> Report:
             all_sigs.update(collected.signatures)
             all_bases.update(collected.bases)
         except SyntaxError:
-            pass  # reported by analyse_source below
+            pass  # reported by _prepare below
 
-    for path, text in sources.items():
-        sub = analyse_source(
-            text,
-            file=_rel(path, base),
-            module=_module_name(path, base),
-            signatures=all_sigs,
-            bases=all_bases,
-        )
+    for sub in _settle(
+        [
+            {
+                "source": text,
+                "file": _rel(path, base),
+                "module": _module_name(path, base),
+                "signatures": all_sigs,
+                "bases": all_bases,
+            }
+            for path, text in sources.items()
+        ]
+    ):
         merged.functions.extend(sub.functions)
         merged.findings.extend(sub.findings)
         merged.parse_failures.extend(sub.parse_failures)
         merged.unanalysed.extend(sub.unanalysed)
+        merged.other_functions.extend(sub.other_functions)
 
     _count_coverage(merged)
     return merged

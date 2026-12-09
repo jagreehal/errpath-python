@@ -9,7 +9,7 @@ Look for these when hunting hidden error paths. A hit is a candidate. It isn't a
 - Returning `None`, `False`, `-1`, `""` or `{}` on failure, or `(ok, value)` / `(value, error)` tuples
 - `Optional[T]` returns where `None` means "failed" rather than "absent"
 - Logging an error and carrying on: `log.exception(...)` with no re-raise or return
-- `.unwrap()` outside `@safe` (errpath flags these as `no-panic`)
+- `.unwrap()` outside `@safe` (errpath flags these as `no-panic`, unless marked `# errpath: allow <reason>`)
 - A `Result` that's dropped: `_ = f()` or a bare `f()` (`no-swallow`)
 - `@safe` (catch-all) in inner code where `@safe_with` would name the errors
 - Callers of library functions that raise (`json.loads`, `int()`, HTTP clients, DB drivers, Pydantic `model_validate`) with no handling nearby

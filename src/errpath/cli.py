@@ -1,4 +1,4 @@
-"""errpath CLI: ir | machine | diagram | review."""
+"""errpath CLI: raises | diagram | machine | review | ir."""
 
 from __future__ import annotations
 
@@ -40,6 +40,15 @@ def _load_function(args: argparse.Namespace) -> Function | None:
     report = analyse_path(Path(args.path))
     fn = _find_function(report.functions, args.function)
     if fn is None:
+        if any(
+            f == args.function or f.endswith("." + args.function) for f in report.other_functions
+        ):
+            print(
+                f"errpath: `{args.function}` isn't analysed: errpath sees no error path in it"
+                " (no raise, no Result, no @safe, and no call to a function that has one)",
+                file=sys.stderr,
+            )
+            return None
         names = ", ".join(f.name for f in report.functions) or "(none)"
         print(f"function {args.function!r} not found; have: {names}", file=sys.stderr)
         return None
@@ -52,6 +61,12 @@ def _load_function(args: argparse.Namespace) -> Function | None:
 def cmd_ir(args: argparse.Namespace) -> int:
     report = analyse_path(Path(args.path))
     return _emit(json.dumps(to_dict(report), indent=2), args.output)
+
+
+def cmd_raises(args: argparse.Namespace) -> int:
+    report = analyse_path(Path(args.path))
+    lines = [f"{fn.id}: {', '.join(fn.raises)}" for fn in report.functions if fn.raises]
+    return _emit("\n".join(lines), args.output)
 
 
 def cmd_machine(args: argparse.Namespace) -> int:
@@ -86,7 +101,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="errpath",
-        description="Result type helpers and error-path analysis for Python",
+        description="See every error path in your Python code",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -94,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
     ir_p.add_argument("path", nargs="?", default=".", help="File or directory")
     ir_p.add_argument("-o", "--output", help="Write to file instead of stdout")
     ir_p.set_defaults(func=cmd_ir)
+
+    raises_p = sub.add_parser("raises", help="List the exceptions each function can raise")
+    raises_p.add_argument("path", nargs="?", default=".", help="File or directory")
+    raises_p.add_argument("-o", "--output", help="Write to file instead of stdout")
+    raises_p.set_defaults(func=cmd_raises)
 
     machine_p = sub.add_parser("machine", help="Emit XState MachineJSON for a function")
     machine_p.add_argument("path", help="File or directory")
@@ -110,7 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
     review_p = sub.add_parser("review", help="Compare error paths between git refs")
     review_p.add_argument("paths", nargs="*", help="Optional paths to limit the review")
     review_p.add_argument("--base", required=True, help="Base git ref")
-    review_p.add_argument("--head", default="HEAD", help="Head git ref (default HEAD)")
+    review_p.add_argument(
+        "--head",
+        default=None,
+        help="Head git ref (default: the working tree, uncommitted changes included)",
+    )
     review_p.add_argument("--repo", default=".", help="Git repository root")
     review_p.add_argument(
         "--diagrams",

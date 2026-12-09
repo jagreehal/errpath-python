@@ -103,3 +103,17 @@ def test_readme_has_the_signup_example_verbatim() -> None:
     readme = (EXAMPLES.parent / "README.md").read_text()
     example = (EXAMPLES / "signup.py").read_text().rstrip("\n")
     assert f"```python\n{example}\n```" in readme
+
+
+def test_orders_example_needs_no_result() -> None:
+    from errpath.analyse import analyse_path
+
+    example = _load_example("orders")
+    assert example.handler({"sku": "sku-1", "quantity": "9", "card": "4242"}) == (
+        409,
+        "out of stock",
+    )
+
+    raises = {fn.name: fn.raises for fn in analyse_path(EXAMPLES / "orders.py").functions}
+    assert raises["place_order"] == ["OutOfStock", "CardDeclined"]
+    assert raises["handler"] == ["CardDeclined"]
